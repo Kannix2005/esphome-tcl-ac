@@ -1,71 +1,40 @@
-//  TCL AC UART Protocol — ESPHome Climate Component
-//  Complete rewrite based on protocol analysis of 1757 captured packets.
-//
-//  Key fixes vs previous version:
-//   1. POLL packet corrected from 7→31 bytes (matches 979 identical captures)
-//   2. setup() syncs YAML config → runtime state
-//   3. STATUS parsing: power detection, display/beeper feedback, room temperature
-//   4. Buffer safety: max size limit + incomplete packet timeout
-//   5. Periodic CMD 0x09/0x0A queries for robust power state detection
-//   6. Removed dead code (get_fan_speed_, celsius_to_raw_)
+// TCL AC UART protocol — ESPHome climate component. Byte layouts: see PROTOCOL.md.
 
 #include "tcl_ac.h"
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
+#include <cmath>
 
 namespace esphome {
 namespace tcl_ac {
 
 static const char *const TAG = "tcl_ac";
 
-// ─── Canonical packets from UART captures (checksum pre-calculated) ─────────
-
-// POLL: 31-byte CMD 0x04 — 100% constant across 979 captured packets
+// 31-byte poll, identical in all captures of the original WiFi module
 static const uint8_t POLL_PACKET[POLL_PACKET_SIZE] = {
-    0xBB, 0x00, 0x01, 0x04, 0x19,           // Header + cmd + len(25)
-    0x00, 0x00, 0x00, 0x08, 0x0F,           // data[0-4]
-    0x00, 0x00, 0x00, 0x06, 0x00,           // data[5-9]
-    0x00, 0x00, 0x00, 0x00, 0x00,           // data[10-14]
-    0x1F, 0x1F, 0x1F, 0x1F, 0x1F,           // data[15-19]
-    0x1F, 0x1F, 0x1F, 0x1F, 0x1F,           // data[20-24]
-    0xA6,                                     // checksum
+    0xBB, 0x00, 0x01, 0x04, 0x19, 0x00, 0x00, 0x00, 0x08, 0x0F, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0xA6,
 };
 
-// SHORT_STATUS query: 8-byte CMD 0x09 — constant
-static const uint8_t SHORT_QUERY[SHORT_QUERY_SIZE] = {
-    0xBB, 0x00, 0x01, 0x09, 0x02, 0x04, 0x00, 0xB5,
-};
+static void publish_if_changed(sensor::Sensor *s, float value) {
+  if (s != nullptr && (!s->has_state() || s->get_raw_state() != value))
+    s->publish_state(value);
+}
 
-// POWER query: 9-byte CMD 0x0A — most common variant (97/102 captures)
-static const uint8_t POWER_QUERY[POWER_QUERY_SIZE] = {
-    0xBB, 0x00, 0x01, 0x0A, 0x03, 0x02, 0x00, 0x05, 0xB4,
-};
-
-// ═════════════════════════════════════════════════════════════════════════════
-//  Component Lifecycle
-// ═════════════════════════════════════════════════════════════════════════════
+// ─── Lifecycle ──────────────────────────────────────────────────────────────
 
 void TclAcClimate::setup() {
-  // ── Sync YAML config → runtime state (FIX: was missing, config had no effect) ──
-  this->beeper_state_ = this->beeper_enabled_;
-  this->display_state_ = this->display_enabled_;
-
-  // Apply YAML vertical direction config
   if (this->vertical_direction_ == 255) {
-    // "swing" in YAML → enable full vertical swing
     this->vertical_swing_ = VerticalSwingDirection::UP_DOWN;
-  } else if (this->vertical_direction_ >= 1 && this->vertical_direction_ <= 5) {
+  } else {
     this->vertical_airflow_ = static_cast<AirflowVerticalDirection>(this->vertical_direction_);
   }
-
-  // Apply YAML horizontal direction config
   if (this->horizontal_direction_ == 255) {
     this->horizontal_swing_ = HorizontalSwingDirection::LEFT_RIGHT;
-  } else if (this->horizontal_direction_ >= 1 && this->horizontal_direction_ <= 5) {
+  } else {
     this->horizontal_airflow_ = static_cast<AirflowHorizontalDirection>(this->horizontal_direction_);
   }
 
-  // Initialize ESPHome climate state
   this->mode = climate::CLIMATE_MODE_OFF;
   this->target_temperature = 25.0f;
   this->current_temperature = NAN;
@@ -73,78 +42,78 @@ void TclAcClimate::setup() {
   this->preset = climate::CLIMATE_PRESET_NONE;
   this->swing_mode = climate::CLIMATE_SWING_OFF;
 
-  // Pre-allocate RX buffer
   this->rx_buffer_.reserve(RX_BUFFER_MAX);
+  this->last_poll_ = millis() - POLL_INTERVAL;  // poll right away
 
-  // Subscribe to external temperature sensor if configured
   if (this->sensor_ != nullptr) {
     this->sensor_->add_on_state_callback([this](float state) {
-      if (!std::isnan(state)) {
-        this->current_temperature = state;
+      float before = this->current_temperature;
+      this->update_current_temperature_();
+      if (before != this->current_temperature && !(std::isnan(before) && std::isnan(this->current_temperature)))
         this->publish_state();
-      }
     });
   }
-
-  ESP_LOGCONFIG(TAG, "TCL AC initialized (beeper=%s, display=%s, vert=%d, horiz=%d, ext_sensor=%s)",
-                this->beeper_state_ ? "ON" : "OFF",
-                this->display_state_ ? "ON" : "OFF",
-                this->vertical_direction_, this->horizontal_direction_,
-                this->sensor_ != nullptr ? "YES" : "NO");
 }
 
 void TclAcClimate::loop() {
-  // ── Read incoming UART data ──
   while (this->available()) {
     uint8_t b;
     this->read_byte(&b);
     this->handle_rx_byte_(b);
   }
 
-  // ── Discard stale incomplete packet ──
-  if (!this->rx_buffer_.empty() && (millis() - this->last_rx_time_ > PACKET_TIMEOUT)) {
-    ESP_LOGV(TAG, "RX timeout, discarding %d bytes", this->rx_buffer_.size());
-    this->rx_buffer_.clear();
-  }
-
-  // ── Periodic polling ──
   uint32_t now = millis();
+  if (!this->rx_buffer_.empty() && now - this->last_rx_time_ > PACKET_TIMEOUT)
+    this->rx_buffer_.clear();
 
-  if (now - this->last_poll_ >= POLL_INTERVAL) {
-    this->send_poll_();
-    this->last_poll_ = now;
-  }
-
-  // Auxiliary queries: alternate between CMD 0x09 and 0x0A, one per cycle.
-  // Original dongle sent these individually between POLLs, NOT batched.
-  if (now - this->last_aux_query_ >= AUX_QUERY_INTERVAL) {
-    if (this->aux_toggle_) {
-      this->send_power_query_();
-    } else {
-      this->send_short_status_query_();
+  // The AC answers one request at a time (about 300 ms later) and silently drops
+  // anything sent before that answer, so requests are strictly sequenced.
+  if (this->awaiting_response_) {
+    if (now - this->last_tx_ < RESPONSE_TIMEOUT) return;
+    this->awaiting_response_ = false;
+    if (this->set_in_flight_) {
+      this->set_in_flight_ = false;
+      if (this->set_retries_ > 0) {
+        this->set_retries_--;
+        this->set_requested_ = true;
+        ESP_LOGW(TAG, "No answer to SET, retrying");
+      } else {
+        ESP_LOGW(TAG, "No answer to SET, giving up");
+      }
     }
-    this->aux_toggle_ = !this->aux_toggle_;
-    this->last_aux_query_ = now;
-    this->last_poll_ = now;  // Skip next POLL to give AC time to respond
+  }
+  if (now - this->last_rx_time_ < TX_GAP) return;
+
+  if (this->set_requested_) {
+    this->set_requested_ = false;
+    this->set_in_flight_ = true;
+    uint8_t packet[SET_PACKET_SIZE];
+    this->create_set_packet_(packet);
+    this->send_packet_(packet, SET_PACKET_SIZE);
+    this->last_set_ = now;
+    char hex[format_hex_pretty_size(SET_PACKET_SIZE)];
+    ESP_LOGD(TAG, "SET %s", format_hex_pretty_to(hex, packet, SET_PACKET_SIZE));
+  } else if (!this->raw_packet_.empty()) {
+    this->send_packet_(this->raw_packet_.data(), this->raw_packet_.size());
+    char hex[format_hex_pretty_size(RX_BUFFER_MAX)];
+    ESP_LOGI(TAG, "RAW %s", format_hex_pretty_to(hex, this->raw_packet_.data(), this->raw_packet_.size()));
+    this->raw_packet_.clear();
+  } else if (now - this->last_poll_ >= POLL_INTERVAL) {
+    this->send_packet_(POLL_PACKET, POLL_PACKET_SIZE);
+    this->last_poll_ = now;
   }
 }
 
 void TclAcClimate::dump_config() {
   ESP_LOGCONFIG(TAG, "TCL AC Climate:");
-  ESP_LOGCONFIG(TAG, "  Beeper: %s", this->beeper_enabled_ ? "ON" : "OFF");
-  ESP_LOGCONFIG(TAG, "  Display: %s", this->display_enabled_ ? "ON" : "OFF");
-  ESP_LOGCONFIG(TAG, "  Vertical direction: %d", this->vertical_direction_);
-  ESP_LOGCONFIG(TAG, "  Horizontal direction: %d", this->horizontal_direction_);
-  this->check_uart_settings(9600, 1, uart::UART_CONFIG_PARITY_EVEN, 8);
+  ESP_LOGCONFIG(TAG, "  Beeper: %s", ONOFF(this->beeper_state_));
+  ESP_LOGCONFIG(TAG, "  External room sensor: %s", YESNO(this->sensor_ != nullptr));
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  Climate Traits & Control
-// ═════════════════════════════════════════════════════════════════════════════
+// ─── Climate interface ──────────────────────────────────────────────────────
 
 climate::ClimateTraits TclAcClimate::traits() {
   auto traits = climate::ClimateTraits();
-
   traits.set_supported_modes({
       climate::CLIMATE_MODE_OFF,
       climate::CLIMATE_MODE_COOL,
@@ -153,263 +122,154 @@ climate::ClimateTraits TclAcClimate::traits() {
       climate::CLIMATE_MODE_FAN_ONLY,
       climate::CLIMATE_MODE_AUTO,
   });
-
   traits.set_supported_fan_modes({
       climate::CLIMATE_FAN_AUTO,
+      climate::CLIMATE_FAN_QUIET,
       climate::CLIMATE_FAN_LOW,
+      climate::CLIMATE_FAN_MIDDLE,
       climate::CLIMATE_FAN_MEDIUM,
       climate::CLIMATE_FAN_HIGH,
+      climate::CLIMATE_FAN_FOCUS,
   });
-
   traits.set_supported_presets({
       climate::CLIMATE_PRESET_NONE,
       climate::CLIMATE_PRESET_ECO,
-      climate::CLIMATE_PRESET_BOOST,     // TURBO
+      climate::CLIMATE_PRESET_BOOST,  // turbo
       climate::CLIMATE_PRESET_SLEEP,
-      climate::CLIMATE_PRESET_COMFORT,   // QUIET
+      climate::CLIMATE_PRESET_COMFORT,
   });
-
   traits.set_supported_swing_modes({
       climate::CLIMATE_SWING_OFF,
       climate::CLIMATE_SWING_VERTICAL,
       climate::CLIMATE_SWING_HORIZONTAL,
       climate::CLIMATE_SWING_BOTH,
   });
-
   traits.set_visual_min_temperature(16.0f);
-  traits.set_visual_max_temperature(32.0f);
+  traits.set_visual_max_temperature(31.0f);
   traits.set_visual_temperature_step(1.0f);
-  // ESPHome 2026.5+: set_supports_current_temperature() wurde durch Feature-Flags ersetzt
   traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
-
   return traits;
 }
 
 void TclAcClimate::control(const climate::ClimateCall &call) {
-  if (call.get_mode().has_value()) {
+  // A SET carries every setting; before the first status they are only defaults
+  if (!this->status_received_) {
+    ESP_LOGW(TAG, "No status from the AC yet, command ignored");
+    return;
+  }
+  if (call.get_mode().has_value())
     this->mode = *call.get_mode();
-  }
-
-  if (call.get_target_temperature().has_value()) {
+  if (call.get_target_temperature().has_value())
     this->target_temperature = *call.get_target_temperature();
-  }
-
-  if (call.get_fan_mode().has_value()) {
+  if (call.get_fan_mode().has_value())
     this->fan_mode = *call.get_fan_mode();
-  }
-
-  if (call.get_preset().has_value()) {
-    climate::ClimatePreset p = *call.get_preset();
-
-    // Clear mutually exclusive flags
-    this->eco_mode_ = false;
-    this->turbo_mode_ = false;
-    this->quiet_mode_ = false;
-
-    switch (p) {
-      case climate::CLIMATE_PRESET_ECO:
-        this->eco_mode_ = true;
-        if (this->mode != climate::CLIMATE_MODE_OFF)
-          this->mode = climate::CLIMATE_MODE_AUTO;  // ECO requires AUTO
-        break;
-      case climate::CLIMATE_PRESET_BOOST:
-        this->turbo_mode_ = true;
-        break;
-      case climate::CLIMATE_PRESET_COMFORT:
-        this->quiet_mode_ = true;
-        break;
-      case climate::CLIMATE_PRESET_SLEEP:
-        // Handled in create_set_packet_ via byte[19]
-        break;
-      default:
-        break;
-    }
-    this->preset = p;
-  }
-
-  if (call.get_swing_mode().has_value()) {
+  if (call.get_swing_mode().has_value())
     this->swing_mode = *call.get_swing_mode();
+  if (call.get_preset().has_value()) {
+    this->preset = *call.get_preset();
+    this->eco_mode_ = this->preset == climate::CLIMATE_PRESET_ECO;
+    this->turbo_mode_ = this->preset == climate::CLIMATE_PRESET_BOOST;
+    this->sleep_mode_ = this->preset == climate::CLIMATE_PRESET_SLEEP;
+    this->comfort_mode_ = this->preset == climate::CLIMATE_PRESET_COMFORT;
   }
-
   this->publish_state();
-
-  // Build and send SET packet
-  uint8_t packet[SET_PACKET_SIZE];
-  this->create_set_packet_(packet);
-  this->send_packet_(packet, SET_PACKET_SIZE);
-  ESP_LOGD(TAG, "SET sent (mode=%d, temp=%.0f)", (int)this->mode, this->target_temperature);
+  this->send_set_();
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  SET Packet Construction (38 bytes, CMD 0x03)
-//  Validated against 43 captured SET packets
-// ═════════════════════════════════════════════════════════════════════════════
+// ─── SET packet (38 bytes) ──────────────────────────────────────────────────
 
 void TclAcClimate::create_set_packet_(uint8_t *packet) {
   memset(packet, 0, SET_PACKET_SIZE);
-
-  // Header [0-2]
   packet[0] = HEADER_BYTE;
   packet[1] = DIR_MCU_TO_AC_1;
   packet[2] = DIR_MCU_TO_AC_2;
-
-  // Command + data length [3-4]
   packet[3] = CMD_SET;
-  packet[4] = 0x20;  // 32 data bytes
+  packet[4] = 0x20;
+  packet[5] = 0x03;
+  packet[6] = 0x01;
+  packet[13] = 0x01;  // the AC ignores the packet without this
+  packet[29] = 0x20;
 
-  // Constants [5-6, 13, 29] — must match captures exactly
-  packet[5]  = 0x03;
-  packet[6]  = 0x01;
-  packet[13] = 0x01;  // Required constant — AC rejects packet without this
-  packet[29] = 0x20;  // Required constant
-
-  // ── Byte[7]: Power / Display / Beeper / ECO ──
-  if (this->eco_mode_)      packet[7] |= SET_ECO;
+  if (this->eco_mode_) packet[7] |= SET_ECO;
   if (this->display_state_) packet[7] |= SET_DISPLAY;
-  if (this->beeper_state_)  packet[7] |= SET_BEEPER;
+  if (this->beeper_state_) packet[7] |= SET_BEEPER;
 
-  // ── Byte[8]: Operating mode + special flags ──
   switch (this->mode) {
-    case climate::CLIMATE_MODE_OFF:
-      // No SET_POWER bit → AC interprets as OFF
-      break;
-    case climate::CLIMATE_MODE_HEAT:
-      packet[7] |= SET_POWER;
-      packet[8] |= MODE_HEAT;
-      break;
-    case climate::CLIMATE_MODE_DRY:
-      packet[7] |= SET_POWER;
-      packet[8] |= MODE_DRY;
-      break;
-    case climate::CLIMATE_MODE_COOL:
-      packet[7] |= SET_POWER;
-      packet[8] |= MODE_COOL;
-      break;
-    case climate::CLIMATE_MODE_FAN_ONLY:
-      packet[7] |= SET_POWER;
-      packet[8] |= MODE_FAN_ONLY;
-      break;
-    case climate::CLIMATE_MODE_AUTO:
-      packet[7] |= SET_POWER;
-      packet[8] |= MODE_AUTO;
-      break;
-    default:
-      packet[7] |= SET_POWER;
-      packet[8] |= MODE_COOL;  // Safe default
-      break;
+    case climate::CLIMATE_MODE_OFF: break;
+    case climate::CLIMATE_MODE_HEAT: packet[8] = MODE_HEAT; break;
+    case climate::CLIMATE_MODE_DRY: packet[8] = MODE_DRY; break;
+    case climate::CLIMATE_MODE_FAN_ONLY: packet[8] = MODE_FAN_ONLY; break;
+    case climate::CLIMATE_MODE_AUTO: packet[8] = MODE_AUTO; break;
+    default: packet[8] = MODE_COOL; break;
   }
+  if (this->mode != climate::CLIMATE_MODE_OFF) packet[7] |= SET_POWER;
 
-  // Special mode flags (byte[8] upper bits)
-  if (this->quiet_mode_) packet[8] |= SET_QUIET;
   if (this->turbo_mode_) packet[8] |= SET_TURBO;
   if (this->health_mode_) packet[8] |= SET_HEALTH;
+  if (this->comfort_mode_) packet[8] |= SET_COMFORT;
 
-  // ── Byte[9]: Target temperature (formula: 111 - celsius) ──
-  // Validated: SET byte[9] = 0x56 for 25°C (111-25=86=0x56) ✓
-  int raw_temp = 111 - (int)(this->target_temperature + 0.5f);
-  if (raw_temp < 79) raw_temp = 79;    // min 32°C
-  if (raw_temp > 95) raw_temp = 95;    // max 16°C
-  packet[9] = (uint8_t)raw_temp;
+  int celsius = (int) lroundf(this->target_temperature);
+  if (celsius < 16) celsius = 16;
+  if (celsius > 31) celsius = 31;
+  packet[9] = (uint8_t) (111 - celsius);
 
-  // ── Byte[10]: Fan speed (bits 0-2) + vertical swing enable (bits 3-5) ──
   switch (this->fan_mode.value_or(climate::CLIMATE_FAN_AUTO)) {
-    case climate::CLIMATE_FAN_AUTO:   break;  // 0x00
-    case climate::CLIMATE_FAN_LOW:    packet[10] |= FAN_LOW;  break;
-    case climate::CLIMATE_FAN_MEDIUM: packet[10] |= FAN_MED;  break;
-    case climate::CLIMATE_FAN_HIGH:   packet[10] |= FAN_MAX;  break;
-    default:                          break;
+    case climate::CLIMATE_FAN_QUIET: packet[8] |= SET_QUIET; break;
+    case climate::CLIMATE_FAN_LOW: packet[10] = FAN_LOW; break;
+    case climate::CLIMATE_FAN_MIDDLE: packet[10] = FAN_MIDDLE; break;
+    case climate::CLIMATE_FAN_MEDIUM: packet[10] = FAN_MED; break;
+    case climate::CLIMATE_FAN_FOCUS: packet[10] = FAN_FOCUS; break;
+    case climate::CLIMATE_FAN_HIGH: packet[10] = FAN_HIGH; break;
+    default: break;
   }
 
-  // ESPHome swing modes → byte[10] and byte[11] enable flags
-  switch (this->swing_mode) {
-    case climate::CLIMATE_SWING_VERTICAL:
-      packet[10] |= VERT_SWING_ENABLE;
-      break;
-    case climate::CLIMATE_SWING_HORIZONTAL:
-      packet[11] |= HORIZ_SWING_ENABLE;
-      break;
-    case climate::CLIMATE_SWING_BOTH:
-      packet[10] |= VERT_SWING_ENABLE;
-      packet[11] |= HORIZ_SWING_ENABLE;
-      break;
-    default:
-      break;
-  }
+  if (this->swing_mode == climate::CLIMATE_SWING_VERTICAL || this->swing_mode == climate::CLIMATE_SWING_BOTH)
+    packet[10] |= VERT_SWING_ENABLE;
+  if (this->swing_mode == climate::CLIMATE_SWING_HORIZONTAL || this->swing_mode == climate::CLIMATE_SWING_BOTH)
+    packet[11] |= HORIZ_SWING_ENABLE;
 
-  // ── Byte[19]: Sleep mode ──
-  if (this->preset.value_or(climate::CLIMATE_PRESET_NONE) == climate::CLIMATE_PRESET_SLEEP) {
-    packet[19] = 0x01;
-  }
+  if (this->sleep_mode_) packet[19] = 0x01;
 
-  // ── Presets applied to packet (in case control() already set flags) ──
-  switch (this->preset.value_or(climate::CLIMATE_PRESET_NONE)) {
-    case climate::CLIMATE_PRESET_ECO:
-      packet[7] |= SET_ECO;
-      break;
-    case climate::CLIMATE_PRESET_COMFORT:
-      packet[8] |= SET_COMFORT;
-      break;
-    default:
-      break;
-  }
+  packet[32] = (static_cast<uint8_t>(this->vertical_swing_) << 3) | static_cast<uint8_t>(this->vertical_airflow_);
+  packet[33] = (static_cast<uint8_t>(this->horizontal_swing_) << 3) | static_cast<uint8_t>(this->horizontal_airflow_);
 
-  // ── Byte[32]: Vertical swing direction (bits 3-4) + airflow position (bits 0-2) ──
-  switch (this->vertical_swing_) {
-    case VerticalSwingDirection::OFF:      break;
-    case VerticalSwingDirection::UP_DOWN:  packet[32] |= 0b00001000; break;
-    case VerticalSwingDirection::UPSIDE:   packet[32] |= 0b00010000; break;
-    case VerticalSwingDirection::DOWNSIDE: packet[32] |= 0b00011000; break;
-  }
-  switch (this->vertical_airflow_) {
-    case AirflowVerticalDirection::LAST:     break;
-    case AirflowVerticalDirection::MAX_UP:   packet[32] |= 0b00000001; break;
-    case AirflowVerticalDirection::UP:       packet[32] |= 0b00000010; break;
-    case AirflowVerticalDirection::CENTER:   packet[32] |= 0b00000011; break;
-    case AirflowVerticalDirection::DOWN:     packet[32] |= 0b00000100; break;
-    case AirflowVerticalDirection::MAX_DOWN: packet[32] |= 0b00000101; break;
-  }
-
-  // ── Byte[33]: Horizontal swing direction (bits 3-5) + airflow position (bits 0-2) ──
-  switch (this->horizontal_swing_) {
-    case HorizontalSwingDirection::OFF:        break;
-    case HorizontalSwingDirection::LEFT_RIGHT: packet[33] |= 0b00001000; break;
-    case HorizontalSwingDirection::LEFTSIDE:   packet[33] |= 0b00010000; break;
-    case HorizontalSwingDirection::CENTER:     packet[33] |= 0b00011000; break;
-    case HorizontalSwingDirection::RIGHTSIDE:  packet[33] |= 0b00100000; break;
-  }
-  switch (this->horizontal_airflow_) {
-    case AirflowHorizontalDirection::LAST:      break;
-    case AirflowHorizontalDirection::MAX_LEFT:  packet[33] |= 0b00000001; break;
-    case AirflowHorizontalDirection::LEFT:      packet[33] |= 0b00000010; break;
-    case AirflowHorizontalDirection::CENTER:    packet[33] |= 0b00000011; break;
-    case AirflowHorizontalDirection::RIGHT:     packet[33] |= 0b00000100; break;
-    case AirflowHorizontalDirection::MAX_RIGHT: packet[33] |= 0b00000101; break;
-  }
-
-  // ── Checksum ──
   packet[SET_PACKET_SIZE - 1] = this->xor_checksum_(packet, SET_PACKET_SIZE - 1);
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  TX Methods
-// ═════════════════════════════════════════════════════════════════════════════
+// The packet is built from the settings at the moment it goes out (see loop), so
+// several changes in quick succession end up in one SET.
+void TclAcClimate::send_set_() {
+  if (!this->status_received_) return;
+  this->set_requested_ = true;
+  this->set_retries_ = SET_RETRIES;
+}
 
 void TclAcClimate::send_packet_(const uint8_t *data, size_t len) {
   this->write_array(data, len);
   this->flush();
-  ESP_LOGV(TAG, "TX %d bytes, cmd=0x%02X", len, data[3]);
+  this->last_tx_ = millis();
+  this->awaiting_response_ = true;
 }
 
-void TclAcClimate::send_poll_() {
-  this->send_packet_(POLL_PACKET, POLL_PACKET_SIZE);
-}
-
-void TclAcClimate::send_short_status_query_() {
-  this->send_packet_(SHORT_QUERY, SHORT_QUERY_SIZE);
-}
-
-void TclAcClimate::send_power_query_() {
-  this->send_packet_(POWER_QUERY, POWER_QUERY_SIZE);
+void TclAcClimate::send_raw_hex(const std::string &hex) {
+  std::vector<uint8_t> data;
+  int high = -1;
+  for (char c : hex) {
+    int v = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+    if (v < 0) continue;
+    if (high < 0) {
+      high = v;
+    } else {
+      data.push_back((uint8_t) (high << 4 | v));
+      high = -1;
+    }
+  }
+  if (data.size() < 6 || data.size() > RX_BUFFER_MAX) {
+    ESP_LOGW(TAG, "Raw packet length invalid");
+    return;
+  }
+  data.back() = this->xor_checksum_(data.data(), data.size() - 1);
+  this->raw_packet_ = data;
 }
 
 uint8_t TclAcClimate::xor_checksum_(const uint8_t *data, size_t len) {
@@ -418,427 +278,184 @@ uint8_t TclAcClimate::xor_checksum_(const uint8_t *data, size_t len) {
   return cs;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  RX Packet Framing
-// ═════════════════════════════════════════════════════════════════════════════
+// ─── RX framing ─────────────────────────────────────────────────────────────
 
 void TclAcClimate::handle_rx_byte_(uint8_t b) {
   this->last_rx_time_ = millis();
-
-  // Buffer overflow protection
-  if (this->rx_buffer_.size() >= RX_BUFFER_MAX) {
-    ESP_LOGW(TAG, "RX overflow (%d bytes), resetting", this->rx_buffer_.size());
-    this->rx_buffer_.clear();
-  }
-
+  if (this->rx_buffer_.size() >= RX_BUFFER_MAX) this->rx_buffer_.clear();
   this->rx_buffer_.push_back(b);
-
-  // Need at least 5 bytes: header(3) + cmd(1) + len(1)
   if (this->rx_buffer_.size() < 5) return;
 
-  // Validate AC→MCU header: BB 01 00
-  if (this->rx_buffer_[0] != HEADER_BYTE ||
-      this->rx_buffer_[1] != DIR_AC_TO_MCU_1 ||
+  if (this->rx_buffer_[0] != HEADER_BYTE || this->rx_buffer_[1] != DIR_AC_TO_MCU_1 ||
       this->rx_buffer_[2] != DIR_AC_TO_MCU_2) {
-    // Drop first byte, try to re-sync
     this->rx_buffer_.erase(this->rx_buffer_.begin());
     return;
   }
 
-  // Calculate expected total packet size
-  uint8_t data_len = this->rx_buffer_[4];
-  size_t expected = 5 + (size_t)data_len + 1;  // header(3)+cmd(1)+len(1) + data + checksum(1)
-
+  size_t expected = 5 + (size_t) this->rx_buffer_[4] + 1;
   if (expected > RX_BUFFER_MAX) {
-    ESP_LOGW(TAG, "Bad data length %d, resetting", data_len);
     this->rx_buffer_.clear();
     return;
   }
-
-  // Wait for complete packet
   if (this->rx_buffer_.size() < expected) return;
 
-  // Validate checksum
-  uint8_t calc = this->xor_checksum_(this->rx_buffer_.data(), expected - 1);
-  uint8_t recv = this->rx_buffer_[expected - 1];
-
-  if (calc == recv) {
-    this->dispatch_packet_(this->rx_buffer_.data(), expected);
-  } else {
-    ESP_LOGW(TAG, "Checksum fail: cmd=0x%02X calc=0x%02X recv=0x%02X",
-             this->rx_buffer_[3], calc, recv);
+  const uint8_t *pkt = this->rx_buffer_.data();
+  if (this->xor_checksum_(pkt, expected - 1) != pkt[expected - 1]) {
+    ESP_LOGW(TAG, "Checksum mismatch, cmd=0x%02X", pkt[3]);
+    this->rx_buffer_.clear();
+    return;  // keep waiting; a lost SET is retried after the timeout
   }
-
+  this->awaiting_response_ = false;
+  if (pkt[3] == CMD_SET) this->set_in_flight_ = false;
+  if ((pkt[3] == CMD_SET || pkt[3] == CMD_POLL) && pkt[4] == STATUS_PAYLOAD_SIZE) {
+    this->parse_status_(pkt + 5);
+  } else {
+    char hex[format_hex_pretty_size(RX_BUFFER_MAX)];
+    ESP_LOGD(TAG, "RX cmd=0x%02X %s", pkt[3], format_hex_pretty_to(hex, pkt, expected));
+  }
   this->rx_buffer_.clear();
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  Packet Dispatch
-// ═════════════════════════════════════════════════════════════════════════════
+// ─── STATUS (55 payload bytes) ──────────────────────────────────────────────
 
-void TclAcClimate::dispatch_packet_(const uint8_t *pkt, size_t len) {
-  uint8_t cmd = pkt[3];
-  uint8_t data_len = pkt[4];
-  const uint8_t *payload = pkt + 5;
+void TclAcClimate::parse_status_(const uint8_t *p) {
+  auto prev_mode = this->mode;
+  auto prev_target = this->target_temperature;
+  auto prev_fan = this->fan_mode;
+  auto prev_swing = this->swing_mode;
+  auto prev_preset = this->preset;
+  auto prev_current = this->current_temperature;
 
-  switch (cmd) {
-    case CMD_SET:   // SET response (61 bytes, data_len=55)
-    case CMD_POLL:  // POLL response (61 bytes, data_len=55)
-    case CMD_ECHO:  // Status echo (same format)
-      if (data_len >= 32) {
-        this->parse_status_(payload, data_len);
-      }
-      break;
+  this->publish_measurements_(p);
+  // Right after a SET the AC still reports some of the old settings
+  bool settling = this->set_requested_ || this->set_in_flight_ ||
+                  (this->status_received_ && millis() - this->last_set_ < SET_HOLD_TIME);
+  if (!settling) this->adopt_reported_settings_(p);
+  this->status_received_ = true;
 
-    case CMD_POWER:  // Power status (51 bytes, data_len=45)
-      this->parse_power_(payload, data_len);
-      break;
+  bool current_changed = std::isnan(prev_current) != std::isnan(this->current_temperature) ||
+                         (!std::isnan(prev_current) && fabsf(prev_current - this->current_temperature) >= 0.05f);
+  if (current_changed || prev_mode != this->mode || prev_target != this->target_temperature ||
+      prev_fan != this->fan_mode || prev_swing != this->swing_mode || prev_preset != this->preset)
+    this->publish_state();
+}
 
-    case CMD_TEMP:   // Temp response (17 bytes, data_len=11)
-      this->parse_temp_(payload, data_len);
-      break;
+void TclAcClimate::publish_measurements_(const uint8_t *p) {
+  // Room temperature: 0.2 °C steps, offset -20 °C. The AC only ever reports whole degrees.
+  this->indoor_temperature_ = (float) ((p[12] << 1) | ((p[13] >> 3) & 0x01)) / 5.0f - 20.0f;
+  this->update_current_temperature_();
 
-    case CMD_SHORT:  // Short status (51 bytes, all constant) — acknowledge only
-      ESP_LOGV(TAG, "Short status (0x09) received");
-      break;
+  publish_if_changed(this->indoor_temperature_sensor_, this->indoor_temperature_);
+  publish_if_changed(this->indoor_coil_temperature_sensor_, (float) p[25] * 0.4f - 20.0f);
+  publish_if_changed(this->outdoor_temperature_sensor_, (float) p[30] - 20.0f);
+  publish_if_changed(this->outdoor_coil_temperature_sensor_, (float) p[31] - 20.0f);
+  publish_if_changed(this->discharge_temperature_sensor_, (float) p[32] - 20.0f);
+  publish_if_changed(this->compressor_frequency_sensor_, (float) p[34]);
+  publish_if_changed(this->fan_speed_sensor_, (float) p[29] * 10.0f);
+  publish_if_changed(this->current_sensor_, (float) p[41]);
+  publish_if_changed(this->voltage_sensor_, (float) p[40]);
+}
 
-    case CMD_TIME:   // Time sync ack
-      ESP_LOGV(TAG, "Time sync ack received");
-      break;
-
-    default:
-      ESP_LOGV(TAG, "Unknown response: cmd=0x%02X len=%d", cmd, data_len);
-      break;
+void TclAcClimate::update_current_temperature_() {
+  if (this->sensor_ != nullptr && !std::isnan(this->sensor_->state)) {
+    this->current_temperature = this->sensor_->state;
+  } else {
+    this->current_temperature = this->indoor_temperature_;
   }
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  STATUS Response Parsing (61 bytes, CMD 0x03/0x04)
-//
-//  Payload layout verified against original I-am-nightingale/tclac project:
-//    [0-1]  Type/constant (0x04 0x00)
-//    [2]    mainPara: Power + Mode combined byte
-//           Bit 7 (0x80): Power OFF / standby override
-//           Bit 6 (0x40): ECO mode (NOT display!)
-//           Bit 4 (0x10): Power ON (reliable ON indicator)
-//           Bits 0-3: Mode (1=cool, 2=fan, 3=dry, 4=heat, 5=auto)
-//    [3]    secPara: Fan speed (upper nibble) + Target temp (lower nibble)
-//           Upper 0xF0: Fan (0x80=auto, 0x90=low, 0xA0=med, 0xD0=high)
-//           Lower 0x0F: Target temp = nibble + 16 (range 16–31°C)
-//    [4]    Flags (bit 2 = comfort preset)
-//    [5]    Swing mode (bits 5-6: 0x00=off, 0x20=horiz, 0x40=vert, 0x60=both)
-//    [12-13] Room temperature (16-bit NTC sensor)
-//           Formula: ((payload[12] << 8 | payload[13]) / 374.0 - 32.0) / 1.8 = °C
-//    [14]   Flags (bit 0 = sleep preset, bit 7 = compressor running)
-//    [25]   Internal sensor (evaporator/pipe), NOT room temp
-//    [28]   Quiet fan flag (bit 7)
-//    NOTE: Display, beeper, health, turbo are NOT in STATUS (write-only).
-// ═════════════════════════════════════════════════════════════════════════════
+void TclAcClimate::adopt_reported_settings_(const uint8_t *p) {
+  // Reported in every state
+  this->target_temperature = (float) ((p[3] & 0x0F) + 16);
+  this->vertical_airflow_ = static_cast<AirflowVerticalDirection>(p[46] & 0x07);
+  this->vertical_swing_ = static_cast<VerticalSwingDirection>((p[46] >> 3) & 0x03);
+  this->horizontal_airflow_ = static_cast<AirflowHorizontalDirection>(p[47] & 0x07);
+  this->horizontal_swing_ = static_cast<HorizontalSwingDirection>((p[47] >> 3) & 0x07);
 
-void TclAcClimate::parse_status_(const uint8_t *payload, size_t len) {
-  if (len < 55) {
-    ESP_LOGW(TAG, "Status too short: %d bytes", len);
+  if (!(p[2] & STA_POWER)) {
+    // While off the AC clears or freezes the remaining flags; keep ours for the next start
+    this->mode = climate::CLIMATE_MODE_OFF;
     return;
   }
 
-  // ── mainPara at payload[2] — Power + Mode combined byte ──
-  // Bit 7 (0x80) = power OFF / standby override
-  // Bit 6 (0x40) = ECO mode (NOT display! Original: dataRX[7] & (1<<6))
-  // Bit 4 (0x10) = reliable ON indicator
-  // Bits 0-3 = mode (1=cool, 2=fan, 3=dry, 4=heat, 5=auto)
-  // NOTE: Display/beeper NOT in STATUS responses (write-only in SET byte[7]).
-  uint8_t main_para = payload[2];
-  bool pwr_on_bit  = (main_para & STA_POWER_ON)  != 0;  // bit 4 (0x10)
-  bool pwr_off_bit = (main_para & STA_POWER_OFF) != 0;  // bit 7 (0x80)
-  bool ac_is_on = pwr_on_bit && !pwr_off_bit;
-  this->ac_is_on_ = ac_is_on;
-
-  // ── secPara at payload[3] — Fan speed (upper nibble) + Target temp (lower nibble) ──
-  uint8_t sec_para = payload[3];
-
-  // ── Target temperature: always read (AC remembers setting even when OFF) ──
-  // Original: target_temperature = (dataRX[FAN_SPEED_POS] & SET_TEMP_MASK) + 16
-  float target_temp = (float)((sec_para & STA_TEMP_MASK) + 16);
-  if (target_temp >= 16.0f && target_temp <= 31.0f) {
-    this->target_temperature = target_temp;
+  switch (p[2] & STA_MODE_MASK) {
+    case STA_MODE_COOL: this->mode = climate::CLIMATE_MODE_COOL; break;
+    case STA_MODE_FAN_ONLY: this->mode = climate::CLIMATE_MODE_FAN_ONLY; break;
+    case STA_MODE_DRY: this->mode = climate::CLIMATE_MODE_DRY; break;
+    case STA_MODE_HEAT: this->mode = climate::CLIMATE_MODE_HEAT; break;
+    case STA_MODE_AUTO: this->mode = climate::CLIMATE_MODE_AUTO; break;
+    default: ESP_LOGW(TAG, "Unknown mode in status byte 0x%02X", p[2]); break;
   }
 
-  ESP_LOGD(TAG, "STATUS main=0x%02X sec=0x%02X (on=%d) target=%.0f fan=0x%02X swing=0x%02X",
-           main_para, sec_para, ac_is_on, target_temp,
-           sec_para & STA_FAN_MASK, payload[5] & STA_SWING_MASK);
-
-  // ── When OFF: clear active modes ──
-  if (!ac_is_on) {
-    if (this->mode != climate::CLIMATE_MODE_OFF) {
-      ESP_LOGI(TAG, "AC reported OFF (mainPara=0x%02X)", main_para);
-      this->mode = climate::CLIMATE_MODE_OFF;
-    }
-    this->swing_mode = climate::CLIMATE_SWING_OFF;
-    this->preset = climate::CLIMATE_PRESET_NONE;
-    this->eco_mode_ = false;
-    this->quiet_mode_ = false;
+  if (p[28] & STA_QUIET) {
+    this->fan_mode = climate::CLIMATE_FAN_QUIET;
   } else {
-    // ── Operating Mode (mainPara lower nibble) ──
-    uint8_t mode_bits = main_para & STA_MODE_MASK;
-    climate::ClimateMode new_mode;
-    switch (mode_bits) {
-      case STA_MODE_COOL:     new_mode = climate::CLIMATE_MODE_COOL; break;
-      case STA_MODE_HEAT:     new_mode = climate::CLIMATE_MODE_HEAT; break;
-      case STA_MODE_DRY:      new_mode = climate::CLIMATE_MODE_DRY; break;
-      case STA_MODE_FAN_ONLY: new_mode = climate::CLIMATE_MODE_FAN_ONLY; break;
-      case STA_MODE_AUTO:     new_mode = climate::CLIMATE_MODE_AUTO; break;
-      default:
-        ESP_LOGW(TAG, "Unknown mode bits: 0x%02X in mainPara=0x%02X", mode_bits, main_para);
-        new_mode = climate::CLIMATE_MODE_AUTO;
-        break;
-    }
-    if (this->mode != new_mode) {
-      ESP_LOGI(TAG, "Mode changed: %d -> %d (mainPara=0x%02X)", this->mode, new_mode, main_para);
-    }
-    this->mode = new_mode;
-
-    // ── Fan Speed (secPara upper nibble) ──
-    // Quiet fan override: payload[28] bit 7 (original: dataRX[33] & FAN_QUIET)
-    if (len >= 29 && (payload[28] & 0x80)) {
-      this->fan_mode = climate::CLIMATE_FAN_LOW;  // Quiet → map to LOW
-      this->quiet_mode_ = true;
-    } else {
-      this->quiet_mode_ = false;
-      uint8_t fan_raw = sec_para & STA_FAN_MASK;
-      switch (fan_raw) {
-        case STA_FAN_AUTO:   this->fan_mode = climate::CLIMATE_FAN_AUTO; break;
-        case STA_FAN_LOW:    this->fan_mode = climate::CLIMATE_FAN_LOW; break;
-        case STA_FAN_MEDIUM: this->fan_mode = climate::CLIMATE_FAN_MEDIUM; break;
-        case STA_FAN_MIDDLE: this->fan_mode = climate::CLIMATE_FAN_MEDIUM; break;
-        case STA_FAN_HIGH:   this->fan_mode = climate::CLIMATE_FAN_HIGH; break;
-        case STA_FAN_FOCUS:  this->fan_mode = climate::CLIMATE_FAN_HIGH; break;
-        default:
-          ESP_LOGW(TAG, "Unknown fan: 0x%02X in sec=0x%02X", fan_raw, sec_para);
-          this->fan_mode = climate::CLIMATE_FAN_AUTO;
-          break;
-      }
-    }
-
-    // ── Swing Mode (payload[5] bits 5-6) ──
-    // Original: SWING_MODE_MASK(0x60) on dataRX[10] = our payload[5]
-    uint8_t swing_raw = payload[5] & STA_SWING_MASK;
-    switch (swing_raw) {
-      case STA_SWING_OFF:   this->swing_mode = climate::CLIMATE_SWING_OFF; break;
-      case STA_SWING_VERT:  this->swing_mode = climate::CLIMATE_SWING_VERTICAL; break;
-      case STA_SWING_HORIZ: this->swing_mode = climate::CLIMATE_SWING_HORIZONTAL; break;
-      case STA_SWING_BOTH:  this->swing_mode = climate::CLIMATE_SWING_BOTH; break;
-    }
-
-    // ── Presets: ECO / Comfort / Sleep ──
-    // ECO: mainPara bit 6 (original: dataRX[7] & (1<<6))
-    // Comfort: payload[4] bit 2 (original: dataRX[9] & (1<<2))
-    // Sleep: payload[14] bit 0 (original: dataRX[19] & (1<<0))
-    // NOTE: Turbo (BOOST) and Health are write-only — not in STATUS.
-    bool eco = (main_para & 0x40) != 0;
-    bool comfort = (payload[4] & 0x04) != 0;
-    bool sleep_on = (len >= 15) && ((payload[14] & 0x01) != 0);
-    this->eco_mode_ = eco;
-    if (eco) {
-      this->preset = climate::CLIMATE_PRESET_ECO;
-    } else if (comfort) {
-      this->preset = climate::CLIMATE_PRESET_COMFORT;
-    } else if (sleep_on) {
-      this->preset = climate::CLIMATE_PRESET_SLEEP;
-    } else {
-      this->preset = climate::CLIMATE_PRESET_NONE;
+    switch ((p[3] >> 4) & 0x07) {
+      case STA_FAN_AUTO: this->fan_mode = climate::CLIMATE_FAN_AUTO; break;
+      case STA_FAN_LOW: this->fan_mode = climate::CLIMATE_FAN_LOW; break;
+      case STA_FAN_MED: this->fan_mode = climate::CLIMATE_FAN_MEDIUM; break;
+      case STA_FAN_FOCUS: this->fan_mode = climate::CLIMATE_FAN_FOCUS; break;
+      case STA_FAN_MIDDLE: this->fan_mode = climate::CLIMATE_FAN_MIDDLE; break;
+      case STA_FAN_HIGH: this->fan_mode = climate::CLIMATE_FAN_HIGH; break;
+      default: break;
     }
   }
 
-  // ── Room temperature: payload[12:13] with 16-bit NTC formula ──
-  if (len >= 14) {
-    uint16_t temp_raw_16 = ((uint16_t)payload[12] << 8) | payload[13];
-    float room_temp = ((float)temp_raw_16 / 374.0f - 32.0f) / 1.8f;
+  bool vert = p[5] & STA_SWING_VERT;
+  bool horiz = p[5] & STA_SWING_HORIZ;
+  this->swing_mode = vert && horiz ? climate::CLIMATE_SWING_BOTH
+                     : vert        ? climate::CLIMATE_SWING_VERTICAL
+                     : horiz       ? climate::CLIMATE_SWING_HORIZONTAL
+                                   : climate::CLIMATE_SWING_OFF;
 
-    ESP_LOGD(TAG, "Internal NTC: raw=0x%04X (%.1f°C) payload[12:13]=%02X:%02X",
-             temp_raw_16, room_temp, payload[12], payload[13]);
-
-    if (this->sensor_ == nullptr) {
-      if (room_temp >= 0.0f && room_temp <= 50.0f) {
-        if (this->current_temperature != room_temp || std::isnan(this->current_temperature)) {
-          this->current_temperature = room_temp;
-        }
-      } else {
-        ESP_LOGV(TAG, "NTC temp out of range: %.1f°C (raw=0x%04X)", room_temp, temp_raw_16);
-      }
-    }
-  }
-
-  // Log internal pipe/evaporator sensor at payload[25] for reference only
-  if (ac_is_on) {
-    ESP_LOGV(TAG, "Pipe sensor raw=0x%02X payload[25]", payload[25]);
-  }
-
-  this->publish_state();
+  this->display_state_ = p[2] & STA_DISPLAY;
+  this->health_mode_ = p[4] & STA_HEALTH;
+  this->turbo_mode_ = p[2] & STA_TURBO;
+  this->eco_mode_ = p[2] & STA_ECO;
+  this->sleep_mode_ = p[14] & STA_SLEEP;
+  this->comfort_mode_ = p[4] & STA_COMFORT;
+  this->preset = this->turbo_mode_     ? climate::CLIMATE_PRESET_BOOST
+                 : this->eco_mode_     ? climate::CLIMATE_PRESET_ECO
+                 : this->sleep_mode_   ? climate::CLIMATE_PRESET_SLEEP
+                 : this->comfort_mode_ ? climate::CLIMATE_PRESET_COMFORT
+                                       : climate::CLIMATE_PRESET_NONE;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  Power Response Parsing (51 bytes, CMD 0x0A)
-//
-//  Payload[2]:  Power flag (0x0C observed in both ON and standby — unreliable)
-//  Payload[3]:  Flags (0x85 observed)
-//  Payload[16]: Room temperature (raw - 127 = °C), validated against DHT22
-//               ONLY valid when AC is OFF (standby)!
-//               0x93→20°C matches DHT22 reading of 19.9°C.
-//               When AC is ON: payload[16]=0x46 (garbage, not temperature).
-//
-//  NOTE: Do NOT derive power state from CMD 0x0A; STATUS (CMD 0x04) is
-//        authoritative.  The AC returns flag=0x0C even in standby, which
-//        caused a mode flicker bug (COOL↔OFF every 30 s).
-// ═════════════════════════════════════════════════════════════════════════════
-
-void TclAcClimate::parse_power_(const uint8_t *payload, size_t len) {
-  if (len < 3) return;
-
-  uint8_t flag = payload[2];
-  ESP_LOGD(TAG, "POWER flag=0x%02X flags=0x%02X (len=%d)",
-           flag, len >= 4 ? payload[3] : 0, len);
-
-  // ── Extract room temperature from payload[16] ──
-  // Only valid when AC is OFF (standby). When ON, this field contains
-  // non-temperature data (observed 0x46 = garbage).
-  // Skip entirely when external sensor is configured.
-  if (len >= 17 && !this->ac_is_on_ && this->sensor_ == nullptr) {
-    uint8_t temp_raw = payload[16];
-    ESP_LOGD(TAG, "POWER temp_raw=0x%02X (%d) payload[15..18]=%02X:%02X:%02X:%02X",
-             temp_raw, temp_raw,
-             payload[15], payload[16], payload[17], len >= 19 ? payload[18] : 0);
-    if (temp_raw >= 137 && temp_raw <= 167) {  // 10°C .. 40°C
-      float room_temp = (float)temp_raw - 127.0f;
-      if (this->current_temperature != room_temp) {
-        ESP_LOGI(TAG, "Room temp from POWER: %.0f°C (raw=0x%02X)", room_temp, temp_raw);
-        this->current_temperature = room_temp;
-        this->publish_state();
-      }
-    } else {
-      ESP_LOGD(TAG, "POWER temp_raw=0x%02X outside valid range", temp_raw);
-    }
-  } else if (len >= 17 && this->ac_is_on_) {
-    ESP_LOGD(TAG, "POWER skipped (AC is ON, payload[16]=0x%02X is not temperature)", payload[16]);
-  }
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-//  Temp Response Parsing (17 bytes, CMD 0x05)
-//
-//  Rarely sent. Payload[10] varies (0x01, 0x02, 0x04) — meaning unclear.
-//  Not used for temperature; STATUS response is the primary source.
-// ═════════════════════════════════════════════════════════════════════════════
-
-void TclAcClimate::parse_temp_(const uint8_t *payload, size_t len) {
-  if (len < 11) return;
-  ESP_LOGV(TAG, "TEMP response: payload[10]=0x%02X", payload[10]);
-  // No actionable data extracted; kept for future protocol analysis
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-//  Runtime Control Methods (callable from HA actions / lambdas)
-// ═════════════════════════════════════════════════════════════════════════════
+// ─── Runtime control ────────────────────────────────────────────────────────
 
 void TclAcClimate::set_vertical_airflow(AirflowVerticalDirection dir) {
   this->vertical_airflow_ = dir;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 void TclAcClimate::set_horizontal_airflow(AirflowHorizontalDirection dir) {
   this->horizontal_airflow_ = dir;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 void TclAcClimate::set_vertical_swing(VerticalSwingDirection dir) {
   this->vertical_swing_ = dir;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 void TclAcClimate::set_horizontal_swing(HorizontalSwingDirection dir) {
   this->horizontal_swing_ = dir;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 void TclAcClimate::set_display_state(bool state) {
   this->display_state_ = state;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 void TclAcClimate::set_beeper_state(bool state) {
   this->beeper_state_ = state;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
-}
-
-void TclAcClimate::set_eco_mode(bool enabled) {
-  this->eco_mode_ = enabled;
-  if (enabled) {
-    this->turbo_mode_ = false;   // Mutually exclusive
-    this->quiet_mode_ = false;
-  }
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
-}
-
-void TclAcClimate::set_turbo_mode(bool enabled) {
-  this->turbo_mode_ = enabled;
-  if (enabled) {
-    this->eco_mode_ = false;
-    this->quiet_mode_ = false;
-  }
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
-}
-
-void TclAcClimate::set_quiet_mode(bool enabled) {
-  this->quiet_mode_ = enabled;
-  if (enabled) {
-    this->eco_mode_ = false;
-    this->turbo_mode_ = false;
-  }
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 void TclAcClimate::set_health_mode(bool enabled) {
   this->health_mode_ = enabled;
-  if (this->force_mode_) {
-    uint8_t pkt[SET_PACKET_SIZE];
-    this->create_set_packet_(pkt);
-    this->send_packet_(pkt, SET_PACKET_SIZE);
-  }
+  this->send_set_();
 }
 
 }  // namespace tcl_ac

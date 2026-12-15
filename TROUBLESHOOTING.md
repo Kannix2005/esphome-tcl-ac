@@ -188,7 +188,7 @@ You should now see:
 ```
 [C][tcl_ac:xxx]: TCL AC Climate:
 [C][tcl_ac:xxx]:   Beeper: ON
-[C][tcl_ac:xxx]:   Display: OFF
+[C][tcl_ac:xxx]:   External room sensor: NO
 ```
 
 ### 4. Check Home Assistant:
@@ -206,9 +206,7 @@ After successful flash, the component should appear in HA as:
 [14:20:13.540][C][uart.idf:191]:   Stop bits: 1
 [14:20:13.xxx][C][tcl_ac:072]: TCL AC Climate:  # ← Should appear!
 [14:20:13.xxx][C][tcl_ac:073]:   Beeper: ON
-[14:20:13.xxx][C][tcl_ac:074]:   Display: OFF
-[14:20:13.xxx][C][tcl_ac:075]:   Vertical Direction: 5
-[14:20:13.xxx][C][tcl_ac:076]:   Horizontal Direction: 5
+[14:20:13.xxx][C][tcl_ac:074]:   External room sensor: NO
 [14:20:13.542][C][api:222]: Server:
 ```
 

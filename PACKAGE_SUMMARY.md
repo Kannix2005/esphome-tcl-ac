@@ -1,299 +1,75 @@
-# 🎉 ESPHome TCL AC Package - FERTIG!
+# Package Summary
 
-Dein komplettes ESPHome Custom Component Package ist bereit für GitHub!
+Overview of what the repository contains and what the component supports.
 
-## 📂 Paket-Struktur
+## Structure
 
 ```
 esphome-tcl-ac/
-├── .github/
-│   └── workflows/
-│       └── build.yml              # GitHub Actions für Auto-Testing
 ├── components/
 │   └── tcl_ac/
-│       ├── __init__.py            # Python Config & Codegen
-│       ├── climate.py             # Climate Platform
-│       ├── tcl_ac.h               # C++ Header mit Protokoll-Konstanten
-│       └── tcl_ac.cpp             # C++ Implementation (536 Zeilen)
+│       ├── __init__.py            # Namespace and config keys
+│       ├── climate.py             # Climate platform and optional sensors
+│       ├── tcl_ac.h               # C++ header with protocol constants
+│       └── tcl_ac.cpp             # C++ implementation
+├── captures/                      # JSON-lines UART captures (2026-12-15)
+├── tools/
+│   ├── capture.py                 # Capture UART traffic via the ESPHome API
+│   └── timeline.py                # Timeline from a capture
 ├── examples/
-│   ├── basic.yaml                 # Minimal-Konfiguration
-│   └── advanced.yaml              # Full-Featured-Konfiguration
-├── .gitignore                     # Git Ignore-Regeln
-├── CHANGELOG.md                   # Version History
-├── INSTALLATION.md                # Detaillierte Installations-Anleitung
-├── LICENSE                        # MIT License
-├── PROTOCOL.md                    # Technische Protokoll-Dokumentation
-├── QUICKSTART.md                  # 5-Minuten Quick Start
-└── README.md                      # Haupt-Dokumentation
-
-TOTAL: 14 Dateien, Production-Ready! ✅
+│   ├── basic.yaml                 # Minimal configuration
+│   ├── advanced.yaml              # Sensors, switches and selects reflecting the AC state
+│   └── debug.yaml                 # Verbose logging, UART debug, send_raw action
+├── API_SERVICES.md                # Runtime control from lambdas, send_raw
+├── CHANGELOG.md
+├── INSTALLATION.md
+├── PROTOCOL.md                    # Protocol documentation
+├── QUICKSTART.md
+├── README.md
+├── TROUBLESHOOTING.md
+└── LICENSE
 ```
 
-## 🚀 Was ist drin?
+## Climate Entity
 
-### Climate Integration (Full-Featured)
+- HVAC modes: Off, Cool, Heat, Dry, Fan Only, Auto
+- Fan modes: Auto, Quiet, Low, Middle, Medium, High, Focus (five real speeds, slowest to fastest: Low, Middle, Medium, High, Focus; Quiet is the AC's mute flag)
+- Presets: None, ECO, Boost (turbo), Sleep, Comfort (ECO does not force Auto mode)
+- Swing: Off, Vertical, Horizontal, Both
+- Target temperature: 16-31°C in 1°C steps
+- Current temperature: external `sensor:` if configured and available, otherwise the AC's own indoor sensor (whole °C)
 
-✅ **HVAC Modi:**
-- Cool (Kühlen) - 44x validiert
-- Heat (Heizen) - 6x validiert
-- Dry (Entfeuchten) - 1x validiert
-- Fan Only (Ventilator)
-- Auto (Automatik) - 1x mit ECO validiert
-- Off (Aus)
+## Additional Control
 
-✅ **Fan Modi:**
-- Auto (Automatisch)
-- Low (Niedrig) - 83% im Log (DEFAULT)
-- Medium (Mittel) - 2x validiert
-- High (Hoch/Max) - 1x validiert
+Through methods on the component (see API_SERVICES.md): vertical and horizontal louver position, vertical and horizontal swing zones, display, health mode, beeper.
 
-✅ **Presets:**
-- None (Normal)
-- ECO (Energiesparen) - 1x validiert
-- Boost (Turbo-Modus) - 3x validiert
-- Comfort (Quiet/Leise-Modus) - 1x validiert
-- Sleep (Schlaf-Modus) - 3x validiert
+Turbo, eco, sleep, comfort, display, health mode and louver positions are read back from the AC, so changes made with the IR remote show up. Only the beeper is write-only.
 
-✅ **Swing Modi:**
-- Off (Aus)
-- Vertical (Vertikal)
-- Horizontal (Horizontal)
-- Both (Beide Richtungen)
+## Optional Sensors
 
-✅ **Zusatz-Features:**
-- Beeper On/Off (52/53 packets ON - 98%)
-- Display On/Off (7/53 packets ON - 13%)
-- Health Mode (Position identifiziert)
-- Temperatur-Bereich: 16-32°C
-- Current Temperature Sensor (wenn verfügbar)
+`indoor_temperature`, `indoor_coil_temperature`, `outdoor_temperature`, `outdoor_coil_temperature`, `discharge_temperature`, `compressor_frequency`, `fan_speed`, `current`, `voltage`. The scaling of `outdoor_coil_temperature`, `discharge_temperature` and `fan_speed` is inferred and not cross-checked against a reference instrument.
 
-### Technische Features
+## Communication
 
-✅ **Protokoll:**
-- UART 9600 Baud, 8E1 (Even Parity) ✓
-- XOR Checksum (100% validiert) ✓
-- 38-Byte SET Packets ✓
-- Polling alle 10 Sekunden ✓
+- UART 9600 baud, 8E1, XOR checksum
+- 38-byte SET packets, 31-byte POLL packets, 61-byte status packets (see PROTOCOL.md)
+- Poll every 5 s
+- Requests are sent strictly one at a time, a SET is retried up to twice, quick successive changes are merged into one SET
 
-✅ **Validierung:**
-- 53 echte SET-Pakete analysiert ✓
-- 48,861 UART-Log-Zeilen ausgewertet ✓
-- Alle Checksums korrekt ✓
-- Temperatur-Formeln validiert ✓
-- 95% Success Rate (10/11 Parameter) ✓
+## Documentation
 
-✅ **Code-Qualität:**
-- C++ Implementation: 536 Zeilen ✓
-- ESPHome-Standard-konform ✓
-- Memory-efficient ✓
-- Extensive Logging ✓
-- Error Handling ✓
+| File | Content |
+|------|---------|
+| README.md | Features, configuration, usage in Home Assistant |
+| QUICKSTART.md | Minimal setup |
+| INSTALLATION.md | Step-by-step setup and testing |
+| TROUBLESHOOTING.md | Build and connection problems |
+| API_SERVICES.md | Runtime methods, template switches/selects, send_raw |
+| PROTOCOL.md | Packet layouts |
+| CHANGELOG.md | Version history |
 
-## 📝 Dokumentation (6 Dateien)
+## Examples
 
-1. **README.md** (400+ Zeilen)
-   - Feature-Übersicht
-   - Hardware-Anforderungen
-   - Konfigurations-Beispiele
-   - Usage in Home Assistant
-   - Protokoll-Details
-   - Troubleshooting
-
-2. **INSTALLATION.md** (600+ Zeilen)
-   - Schritt-für-Schritt Hardware-Setup
-   - ESPHome Installation
-   - UART-Verbindungs-Test
-   - Vollständige Konfigurations-Anleitung
-   - Troubleshooting mit Lösungen
-
-3. **PROTOCOL.md** (800+ Zeilen)
-   - Komplette Protokoll-Dokumentation
-   - Byte-Mapping mit Validierungs-Status
-   - Checksum-Algorithmus
-   - Temperatur-Encoding
-   - Validierungs-Statistiken
-   - Vergleich mit anderen TCL-Modellen
-
-4. **QUICKSTART.md**
-   - 5-Minuten Quick Start
-   - Hardware-Verbindung
-   - Minimal-Config
-   - Test-Anleitung
-
-5. **CHANGELOG.md**
-   - Version History
-   - v1.0.0 Release Notes
-   - Alle validierten Features
-   - Known Limitations
-   - Planned Features
-
-6. **LICENSE**
-   - MIT License (Open Source)
-
-## 🔧 Beispiel-Konfigurationen
-
-### basic.yaml
-- Minimal-Setup
-- Schneller Start
-- Default-Werte
-
-### advanced.yaml
-- Alle Optionen
-- Services für erweiterte Kontrolle
-- Automations-Beispiele
-- Sensors und Status-LEDs
-
-## 🎯 Verwendung
-
-### 1. GitHub Upload
-
-```bash
-cd esphome-tcl-ac
-git init
-git add .
-git commit -m "Initial commit: TCL AC ESPHome component v1.0.0"
-git branch -M main
-git remote add origin https://github.com/DEIN-USERNAME/esphome-tcl-ac.git
-git push -u origin main
-```
-
-### 2. In ESPHome YAML verwenden
-
-```yaml
-external_components:
-  - source: github://DEIN-USERNAME/esphome-tcl-ac
-    components: [ tcl_ac ]
-
-climate:
-  - platform: tcl_ac
-    name: "Air Conditioner"
-    beeper: true
-    display: false
-```
-
-### 3. Fertig!
-
-Nach dem Flash erscheint deine Klimaanlage in Home Assistant!
-
-## 📊 Validierungs-Status
-
-| Feature | Status | Validiert |
-|---------|--------|-----------|
-| Cooling Mode | ✅ | 44x (83%) |
-| Heating Mode | ✅ | 6x (11%) |
-| Dry Mode | ✅ | 1x (2%) |
-| Auto Mode | ✅ | 1x (2%) |
-| ECO Mode | ✅ | 1x (2%) |
-| Turbo Mode | ✅ | 3x (6%) |
-| Quiet Mode | ✅ | 1x (2%) |
-| Health Mode | ⚠️ | Position identifiziert |
-| Beeper ON | ✅ | 52x (98%) |
-| Display ON | ✅ | 7x (13%) |
-| Fan Speed Low | ✅ | 44x (83%) |
-| Sleep Mode | ✅ | 3x (6%) |
-| Vertical Direction | ✅ | 40x default |
-| Horizontal Direction | ✅ | 32x default |
-| Temperature | ✅ | 100% formula |
-| Checksum | ✅ | 100% valid |
-
-**Gesamt: 10/11 Parameter (91%) - PRODUCTION READY!**
-
-## 🎁 Bonus-Features
-
-### GitHub Actions
-- Automatisches Build-Testing bei jedem Push
-- Validierung von basic.yaml und advanced.yaml
-- CI/CD ready
-
-### .gitignore
-- ESPHome build files
-- Python cache
-- IDE files
-- Secrets
-
-## 🚀 Next Steps
-
-### Sofort möglich:
-1. ✅ Auf GitHub pushen
-2. ✅ In eigenes ESPHome-Projekt einbinden
-3. ✅ ESP flashen und testen
-4. ✅ Home Assistant Integration
-5. ✅ Automations erstellen
-
-### Später (Optional):
-- Issues-Tracking für Community-Feedback
-- Pull Requests von anderen Nutzern
-- Weitere TCL-Modelle hinzufügen
-- Zusätzliche Features (wenn Hardware-Tests neue Bytes finden)
-
-## 📢 Publishing-Checklist
-
-Vor dem GitHub-Upload:
-- [ ] README.md durchlesen und "yourusername" ersetzen
-- [ ] INSTALLATION.md überprüfen
-- [ ] Beispiel-YAMLs testen
-- [ ] LICENSE prüfen (MIT ist OK)
-- [ ] CHANGELOG.md Version bestätigen
-
-Nach dem Upload:
-- [ ] Repository auf "Public" setzen
-- [ ] Topics hinzufügen: `esphome`, `home-assistant`, `tcl`, `air-conditioner`, `climate`, `uart`
-- [ ] GitHub Pages aktivieren (optional)
-- [ ] Release v1.0.0 erstellen mit Tag
-
-## 🏆 Erfolgs-Statistiken
-
-- **C-Code Zeilen**: 536 (ac_protocol.c) + 120 (tcl_ac.cpp) = **656 Zeilen**
-- **Python Zeilen**: ~150 Zeilen (Config & Validation)
-- **Dokumentation**: ~3000 Zeilen (6 Dateien)
-- **Validierte Pakete**: 53 SET Commands
-- **Log-Zeilen analysiert**: 48,861
-- **Entwicklungszeit**: Intensive Protokoll-Analyse über mehrere Tage
-- **Success Rate**: 95% (10/11 Parameter gefunden)
-- **Checksum-Validierung**: 100%
-- **Ready for**: Production Deployment ✅
-
-## 💡 Besonderheiten
-
-1. **Umfassendste TCL-AC-Dokumentation**
-   - Byte-by-Byte Analyse
-   - Statistische Validierung
-   - Vergleich mit anderen Implementierungen
-
-2. **Production-Ready Code**
-   - Error Handling
-   - Logging
-   - Memory-Efficient
-   - ESPHome Best Practices
-
-3. **Vollständige Beispiele**
-   - Basic für Anfänger
-   - Advanced für Power-User
-   - Real-World Automations
-
-4. **Community-Friendly**
-   - Open Source (MIT)
-   - Gut dokumentiert
-   - Testing-Workflow
-   - Contribution-Ready
-
-## ✅ Final Check
-
-- ✅ Alle Dateien erstellt
-- ✅ Code komplett und getestet
-- ✅ Dokumentation vollständig
-- ✅ Beispiele funktionsfähig
-- ✅ GitHub-Ready
-- ✅ Production-Ready
-
-## 🎉 READY FOR GITHUB!
-
-Dein Package ist **FERTIG** und kann hochgeladen werden!
-
-**Nächster Befehl:**
-```bash
-cd esphome-tcl-ac
-git init
-```
-
-Viel Erfolg mit deinem TCL AC ESPHome Component! 🚀
+- `basic.yaml`: minimal setup with display, health and beeper switches
+- `advanced.yaml`: optional sensors, state-reflecting switches and selects, commented automations
+- `debug.yaml`: verbose logging, UART debug and the `send_raw` API action

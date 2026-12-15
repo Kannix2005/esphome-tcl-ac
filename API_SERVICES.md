@@ -1,379 +1,118 @@
-# TCL AC - API Services Documentation
+# TCL AC - Runtime Control
 
-## 🎉 Neue Features (Option A - Direkte API-Calls)
+The climate entity covers mode, target temperature, fan mode, swing and the presets (none, eco, boost, sleep, comfort). Everything else is reached through methods on the component, called from ESPHome lambdas. Usually these are wrapped in template switches and selects, which show up as normal entities in Home Assistant. See `examples/advanced.yaml` for a complete configuration.
 
-Alle erweiterten Features sind über **ESPHome API Services** verfügbar. Diese kannst du direkt in Home Assistant nutzen!
+The ESPHome API services of earlier versions (`set_eco_mode`, `set_turbo_mode`, `set_quiet_mode`, `set_vertical_swing_direction`, `set_horizontal_swing_direction`) and the matching C++ methods have been removed. Use the presets and fan modes of the climate entity instead (see CHANGELOG.md).
 
----
+## Methods
 
-## 📋 Verfügbare Services
+Each setter sends a SET packet to the AC. Getters return the state last reported by the AC (the beeper is the exception, see below).
 
-### 1. **ECO/TURBO/QUIET/HEALTH Modi**
+| Method | Argument | Notes |
+|--------|----------|-------|
+| `set_vertical_airflow` / `get_vertical_airflow` | `AirflowVerticalDirection` | `LAST`, `MAX_UP`, `UP`, `CENTER`, `DOWN`, `MAX_DOWN` (0-5) |
+| `set_horizontal_airflow` / `get_horizontal_airflow` | `AirflowHorizontalDirection` | `LAST`, `MAX_LEFT`, `LEFT`, `CENTER`, `RIGHT`, `MAX_RIGHT` (0-5) |
+| `set_vertical_swing` / `get_vertical_swing` | `VerticalSwingDirection` | `OFF`, `UP_DOWN`, `UPSIDE`, `DOWNSIDE` (0-3) |
+| `set_horizontal_swing` / `get_horizontal_swing` | `HorizontalSwingDirection` | `OFF`, `LEFT_RIGHT`, `LEFTSIDE`, `CENTER`, `RIGHTSIDE` (0-4) |
+| `set_display_state` / `get_display_state` | `bool` | AC display on/off |
+| `set_health_mode` / `get_health_mode` | `bool` | Health mode on/off |
+| `set_beeper_state` / `get_beeper_state` | `bool` | Write-only: the AC does not report the beeper, the getter returns the last value sent |
+| `send_raw_hex` | `std::string` | Debug only, see below |
 
-#### ECO Mode aktivieren/deaktivieren
+Turbo, eco, sleep and comfort are not separate methods. Set them through `climate.control` with `preset:` (`BOOST`, `ECO`, `SLEEP`, `COMFORT`, `NONE`). Quiet is the fan mode `QUIET`.
+
+All of these settings except the beeper are read back from the AC, so changes made with the IR remote are reflected in the getters.
+
+## Example: switch that reflects the real state
+
 ```yaml
-service: esphome.tclac_set_eco_mode
-data:
-  enabled: true  # oder false
+switch:
+  - platform: template
+    name: "AC Display"
+    lambda: 'return id(my_tcl_ac)->get_display_state();'
+    turn_on_action:
+      - lambda: 'id(my_tcl_ac)->set_display_state(true);'
+    turn_off_action:
+      - lambda: 'id(my_tcl_ac)->set_display_state(false);'
 ```
 
-#### TURBO Mode aktivieren/deaktivieren
+Do not set `optimistic`; the `lambda` provides the state.
+
+## Example: select that reflects the real state
+
 ```yaml
-service: esphome.tclac_set_turbo_mode
-data:
-  enabled: true  # oder false
+select:
+  - platform: template
+    name: "AC Vertical Position"
+    options: ["Last", "Max Up", "Up", "Center", "Down", "Max Down"]
+    lambda: |-
+      static const char *const OPTIONS[] = {"Last", "Max Up", "Up", "Center", "Down", "Max Down"};
+      auto v = static_cast<uint8_t>(id(my_tcl_ac)->get_vertical_airflow());
+      if (v >= 6) return {};
+      return std::string(OPTIONS[v]);
+    set_action:
+      - lambda: |-
+          static const char *const OPTIONS[] = {"Last", "Max Up", "Up", "Center", "Down", "Max Down"};
+          for (uint8_t i = 0; i < 6; i++)
+            if (x == OPTIONS[i])
+              id(my_tcl_ac)->set_vertical_airflow(static_cast<esphome::tcl_ac::AirflowVerticalDirection>(i));
 ```
 
-#### QUIET Mode aktivieren/deaktivieren
-```yaml
-service: esphome.tclac_set_quiet_mode
-data:
-  enabled: true  # oder false
-```
+Use `set_action:`, not `on_value:`, `optimistic` or `initial_option`.
 
-#### HEALTH Mode aktivieren/deaktivieren
-```yaml
-service: esphome.tclac_set_health_mode
-data:
-  enabled: true  # oder false
-```
+## Home Assistant automation examples
 
----
+Presets and fan modes go through the standard climate services:
 
-### 2. **Display & Beeper Control**
-
-#### Display ein/aus schalten
-```yaml
-service: esphome.tclac_set_display
-data:
-  state: true  # oder false (false = Display aus, spart Strom)
-```
-
-#### Beeper ein/aus schalten
-```yaml
-service: esphome.tclac_set_beeper
-data:
-  state: true  # oder false (false = stumm)
-```
-
----
-
-### 3. **Vertikale Lamellen (Fixierte Positionen)**
-
-#### Vertikale Airflow-Position setzen
-```yaml
-service: esphome.tclac_set_vertical_airflow
-data:
-  position: 5  # 0=LAST, 1=MAX_UP, 2=UP, 3=CENTER, 4=DOWN, 5=MAX_DOWN
-```
-
-**Optionen:**
-- `0` = LAST (letzte Position)
-- `1` = MAX_UP (ganz nach oben)
-- `2` = UP (nach oben)
-- `3` = CENTER (Mitte)
-- `4` = DOWN (nach unten)
-- `5` = MAX_DOWN (ganz nach unten) ⭐ **STANDARD**
-
----
-
-### 4. **Horizontale Lamellen (Fixierte Positionen)**
-
-#### Horizontale Airflow-Position setzen
-```yaml
-service: esphome.tclac_set_horizontal_airflow
-data:
-  position: 5  # 0=LAST, 1=MAX_LEFT, 2=LEFT, 3=CENTER, 4=RIGHT, 5=MAX_RIGHT
-```
-
-**Optionen:**
-- `0` = LAST (letzte Position)
-- `1` = MAX_LEFT (ganz nach links)
-- `2` = LEFT (nach links)
-- `3` = CENTER (Mitte)
-- `4` = RIGHT (nach rechts)
-- `5` = MAX_RIGHT (ganz nach rechts) ⭐ **STANDARD**
-
----
-
-### 5. **Vertikale Swing-Richtung**
-
-#### Vertikale Swing-Richtung setzen
-```yaml
-service: esphome.tclac_set_vertical_swing_direction
-data:
-  direction: 1  # 0=OFF, 1=UP_DOWN, 2=UPSIDE, 3=DOWNSIDE
-```
-
-**Optionen:**
-- `0` = OFF (kein Schwenken)
-- `1` = UP_DOWN (voller Bereich, auf/ab)
-- `2` = UPSIDE (nur obere Hälfte)
-- `3` = DOWNSIDE (nur untere Hälfte)
-
----
-
-### 6. **Horizontale Swing-Richtung**
-
-#### Horizontale Swing-Richtung setzen
-```yaml
-service: esphome.tclac_set_horizontal_swing_direction
-data:
-  direction: 1  # 0=OFF, 1=LEFT_RIGHT, 2=LEFTSIDE, 3=CENTER, 4=RIGHTSIDE
-```
-
-**Optionen:**
-- `0` = OFF (kein Schwenken)
-- `1` = LEFT_RIGHT (voller Bereich, links/rechts)
-- `2` = LEFTSIDE (nur linke Seite)
-- `3` = CENTER (nur Mitte)
-- `4` = RIGHTSIDE (nur rechte Seite)
-
----
-
-## 🏠 Home Assistant Automationen - Beispiele
-
-### Beispiel 1: ECO-Mode bei Abwesenheit
 ```yaml
 automation:
-  - alias: "AC ECO-Mode aktivieren wenn niemand zuhause"
+  - alias: "AC eco preset when nobody is home"
     trigger:
       - platform: state
         entity_id: group.family
-        to: 'not_home'
+        to: "not_home"
         for: "00:15:00"
     action:
-      - service: esphome.tclac_set_eco_mode
+      - service: climate.set_preset_mode
+        target:
+          entity_id: climate.air_conditioner
         data:
-          enabled: true
-```
+          preset_mode: eco
 
-### Beispiel 2: TURBO-Mode bei hoher Temperatur
-```yaml
-automation:
-  - alias: "AC TURBO bei >28°C"
-    trigger:
-      - platform: numeric_state
-        entity_id: sensor.wohnzimmer_temperatur
-        above: 28
-    action:
-      - service: esphome.tclac_set_turbo_mode
-        data:
-          enabled: true
-```
-
-### Beispiel 3: QUIET-Mode nachts
-```yaml
-automation:
-  - alias: "AC QUIET-Mode nachts"
+  - alias: "AC quiet fan at night"
     trigger:
       - platform: time
         at: "22:00:00"
     action:
-      - service: esphome.tclac_set_quiet_mode
+      - service: climate.set_fan_mode
+        target:
+          entity_id: climate.air_conditioner
         data:
-          enabled: true
-      - service: esphome.tclac_set_beeper
-        data:
-          state: false  # Beeper auch ausschalten
-  
-  - alias: "AC QUIET-Mode aus morgens"
-    trigger:
-      - platform: time
-        at: "07:00:00"
-    action:
-      - service: esphome.tclac_set_quiet_mode
-        data:
-          enabled: false
-      - service: esphome.tclac_set_beeper
-        data:
-          state: true  # Beeper wieder einschalten
+          fan_mode: quiet
 ```
 
-### Beispiel 4: Lamellen nach unten richten
+Display and louver positions are controlled through the template entities from `examples/advanced.yaml` (`switch.ac_display`, `select.ac_vertical_position`, and so on).
+
+## send_raw (debug only)
+
+For protocol analysis, `send_raw_hex` sends an arbitrary packet given as a hex string. The last byte is replaced with the correct checksum. A wrong packet can confuse the AC, so use it only for analysis. To call it from Home Assistant, add an API action:
+
 ```yaml
-automation:
-  - alias: "AC Lamellen nach unten beim Einschalten"
-    trigger:
-      - platform: state
-        entity_id: climate.klimaanlage_wohnzimmer
-        from: 'off'
-        to: 'cool'
-    action:
-      - service: esphome.tclac_set_vertical_airflow
-        data:
-          position: 5  # MAX_DOWN
-      - service: esphome.tclac_set_horizontal_airflow
-        data:
-          position: 5  # MAX_RIGHT
+api:
+  actions:
+    - action: send_raw
+      variables:
+        hex: string
+      then:
+        - lambda: 'id(my_tcl_ac)->send_raw_hex(hex);'
 ```
 
-### Beispiel 5: Display nachts ausschalten
-```yaml
-automation:
-  - alias: "AC Display nachts aus"
-    trigger:
-      - platform: time
-        at: "23:00:00"
-    action:
-      - service: esphome.tclac_set_display
-        data:
-          state: false
-  
-  - alias: "AC Display morgens ein"
-    trigger:
-      - platform: time
-        at: "07:00:00"
-    action:
-      - service: esphome.tclac_set_display
-        data:
-          state: true
-```
+Call it as `esphome.<device_name>_send_raw` with `hex: "BB 00 01 ..."`. The sent packet is logged at INFO level as `RAW ...`.
 
----
-
-## 🎮 Lovelace UI - Dashboard-Karten
-
-### Script-Buttons für schnellen Zugriff
-```yaml
-script:
-  ac_eco_on:
-    alias: "AC ECO"
-    icon: mdi:leaf
-    sequence:
-      - service: esphome.tclac_set_eco_mode
-        data:
-          enabled: true
-  
-  ac_turbo_on:
-    alias: "AC TURBO"
-    icon: mdi:fan-speed-3
-    sequence:
-      - service: esphome.tclac_set_turbo_mode
-        data:
-          enabled: true
-  
-  ac_quiet_on:
-    alias: "AC LEISE"
-    icon: mdi:volume-off
-    sequence:
-      - service: esphome.tclac_set_quiet_mode
-        data:
-          enabled: true
-  
-  ac_lamellen_unten:
-    alias: "Lamellen unten"
-    icon: mdi:arrow-down-bold
-    sequence:
-      - service: esphome.tclac_set_vertical_airflow
-        data:
-          position: 5
-      - service: esphome.tclac_set_horizontal_airflow
-        data:
-          position: 5
-```
-
-### Dashboard-Karte
-```yaml
-type: entities
-title: Klimaanlage Steuerung
-entities:
-  - entity: climate.klimaanlage_wohnzimmer
-  - type: divider
-  - type: button
-    name: ECO Mode
-    icon: mdi:leaf
-    tap_action:
-      action: call-service
-      service: script.ac_eco_on
-  - type: button
-    name: TURBO Mode
-    icon: mdi:fan-speed-3
-    tap_action:
-      action: call-service
-      service: script.ac_turbo_on
-  - type: button
-    name: QUIET Mode
-    icon: mdi:volume-off
-    tap_action:
-      action: call-service
-      service: script.ac_quiet_on
-  - type: button
-    name: Lamellen unten
-    icon: mdi:arrow-down-bold
-    tap_action:
-      action: call-service
-      service: script.ac_lamellen_unten
-```
-
----
-
-## 🔍 Debugging - Logs ansehen
+## Debugging
 
 ```bash
-python -m esphome logs tclac-fixed.yaml --device tclac.local
+esphome logs your-config.yaml
 ```
 
-Bei VERBOSE-Logging siehst du:
-- `[tcl_ac:xxx]: Setting ECO mode: ON`
-- `[tcl_ac:xxx]: Setting vertical airflow direction: 5`
-- `[tcl_ac:xxx]: Created complete SET packet with TCLAC protocol`
-
----
-
-## ✅ Feature-Übersicht
-
-| Feature | Status | Service Name | Parameter |
-|---------|--------|-------------|-----------|
-| ECO Mode | ✅ | `tclac_set_eco_mode` | `enabled: bool` |
-| TURBO Mode | ✅ | `tclac_set_turbo_mode` | `enabled: bool` |
-| QUIET Mode | ✅ | `tclac_set_quiet_mode` | `enabled: bool` |
-| HEALTH Mode | ✅ | `tclac_set_health_mode` | `enabled: bool` |
-| Display Control | ✅ | `tclac_set_display` | `state: bool` |
-| Beeper Control | ✅ | `tclac_set_beeper` | `state: bool` |
-| Vertical Airflow | ✅ | `tclac_set_vertical_airflow` | `position: 0-5` |
-| Horizontal Airflow | ✅ | `tclac_set_horizontal_airflow` | `position: 0-5` |
-| Vertical Swing Direction | ✅ | `tclac_set_vertical_swing_direction` | `direction: 0-3` |
-| Horizontal Swing Direction | ✅ | `tclac_set_horizontal_swing_direction` | `direction: 0-4` |
-
----
-
-## 🚀 Nächste Schritte
-
-1. **In Home Assistant testen:**
-   - Developer Tools → Services
-   - Service auswählen (z.B. `esphome.tclac_set_eco_mode`)
-   - Parameter eingeben (z.B. `enabled: true`)
-   - "CALL SERVICE" klicken
-
-2. **Automationen erstellen:**
-   - Nutze die Beispiele oben
-   - Passe sie an deine Bedürfnisse an
-
-3. **Dashboard-Karten hinzufügen:**
-   - Erstelle Scripts für schnellen Zugriff
-   - Füge Buttons zu deinem Dashboard hinzu
-
----
-
-## 📝 Hinweise
-
-- **Alle Services sind sofort verfügbar** nach dem OTA-Update
-- **Keine zusätzliche Konfiguration nötig** - die Services sind automatisch registriert
-- **Kombination möglich** - du kannst mehrere Services nacheinander aufrufen
-- **force_mode ist aktiviert** - Befehle werden sofort gesendet
-
-**Firmware Version:** 2025.10.1  
-**Compiled:** October 17, 2025, 09:36:32  
-**Firmware Size:** 1.073.142 bytes (1,07 MB)
-
----
-
-## 🐛 Probleme?
-
-Falls ein Service nicht funktioniert:
-1. Logs checken: `python -m esphome logs tclac-fixed.yaml --device tclac.local`
-2. AC aus- und einschalten (vom Strom trennen)
-3. ESPHome neu starten über Home Assistant
-
-Bei Fragen: GitHub Issues im Repository `Kannix2005/esphome-tcl-ac`
+With `logs: tcl_ac: DEBUG` you see each SET (`SET ...`) and each received packet (`RX cmd=0x.. ...`), plus warnings such as `No answer to SET, retrying` and `Checksum mismatch`.

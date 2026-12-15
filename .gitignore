@@ -38,3 +38,5 @@ analyze_results.txt
 
 # VS Code Copilot chat modes (user-specific)
 .github/*.chatmode.md
+# Running capture
+captures/live-*

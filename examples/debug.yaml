@@ -38,6 +38,14 @@ wifi:
 api:
   encryption:
     key: !secret api_key
+  # Analysis only: send an arbitrary packet (hex string, last byte is
+  # replaced by the correct checksum). A wrong packet can confuse the AC.
+  actions:
+    - action: send_raw
+      variables:
+        hex: string
+      then:
+        - lambda: 'id(my_tcl_ac)->send_raw_hex(hex);'
 
 ota:
   - platform: esphome

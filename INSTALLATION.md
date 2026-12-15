@@ -204,9 +204,9 @@ climate:
 
 1. **Check ESPHome logs**:
    ```
-   INFO tcl_ac: TCL AC Climate component initialized
-   INFO tcl_ac: Beeper: ON
-   INFO tcl_ac: Display: OFF
+   [C][tcl_ac:xxx]: TCL AC Climate:
+   [C][tcl_ac:xxx]:   Beeper: ON
+   [C][tcl_ac:xxx]:   External room sensor: NO
    ```
 
 2. **Check Home Assistant**:
@@ -224,24 +224,24 @@ climate:
 
 1. **Turn ON** (mode: Cool, 22°C)
    - AC should power on and start cooling
-   - ESPHome logs: `Sent SET packet to AC`
+   - ESPHome logs (DEBUG): `SET ...`
 
 2. **Change temperature** to 24°C
    - AC should acknowledge
    - Target temp should update
 
-3. **Change fan mode** to Medium
-   - Fan speed should increase
+3. **Change fan mode** to High
+   - Fan speed should increase (speeds, slowest to fastest: Low, Middle, Medium, High, Focus)
 
 4. **Try preset**: Eco
-   - AC should switch to Auto mode with ECO flag
+   - AC should show the ECO flag; the HVAC mode stays unchanged
 
 5. **Enable swing**: Vertical
    - Louvers should start moving
 
 6. **Turn OFF**
    - AC should power off
-   - ESPHome logs: `Sent POWER OFF packet to AC`
+   - ESPHome logs (DEBUG): `SET ...`
 
 ---
 
@@ -306,12 +306,12 @@ Or use Home Assistant ESPHome add-on logs viewer.
 
 ### Temperature shows as "Unknown"
 
-**Reason**: AC doesn't always send temperature response packets.
+**Reason**: No status packet has been received yet, or the configured external `sensor:` is unavailable and the AC reports nothing.
 
 **Solutions:**
-- Wait 30 seconds (polling every 10s)
-- Some AC models don't report current temp
-- Target temp should always work
+- Wait a few seconds (the AC is polled every 5 s)
+- The AC's own indoor sensor reports whole °C only; use an external `sensor:` for finer resolution
+- Check the logs for `No answer to SET` or `Checksum mismatch`
 
 ### WiFi keeps disconnecting
 

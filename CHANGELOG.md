@@ -5,6 +5,40 @@ All notable changes to the ESPHome TCL AC component will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-15
+
+Rewrite of the component. Breaking: several C++ methods were removed.
+
+### Breaking
+- Removed `set_eco_mode`, `set_turbo_mode`, `set_quiet_mode`, `get_eco_mode`, `get_turbo_mode`, `get_quiet_mode`, `set_force_mode`, `set_vertical_swing_direction` and `set_horizontal_swing_direction`. Use the climate presets (`eco`, `boost`, `sleep`, `comfort`) and the `quiet` fan mode, and `set_vertical_swing` / `set_horizontal_swing` for swing zones.
+- ECO no longer forces AUTO mode.
+- Target temperature range is 16-31 °C (was 16-32 °C).
+- Fan modes are now auto, quiet, low, middle, medium, high, focus (five real speeds). Quiet is the AC's mute flag, no longer a preset.
+- The periodic 0x09/0x0A queries were removed. Their answers carry no usable data.
+
+### Added
+- Presets: none, eco, boost (turbo), sleep, comfort.
+- Turbo, eco, sleep, comfort, display, health mode and louver positions are read back from the AC, so changes made with the IR remote show up. Only the beeper stays write-only.
+- Optional sensors under the climate entry: `indoor_temperature` (whole °C), `indoor_coil_temperature`, `outdoor_temperature`, `outdoor_coil_temperature`, `discharge_temperature`, `compressor_frequency`, `fan_speed`, `current` (whole A), `voltage`. The scaling of `outdoor_coil_temperature`, `discharge_temperature` and `fan_speed` is inferred and not cross-checked against a reference instrument.
+- `send_raw_hex(std::string)` for protocol analysis, with an optional `send_raw` API action.
+- `captures/` (UART captures from 2026-12-15) and `tools/capture.py`, `tools/timeline.py`.
+- Template switches and selects can reflect the real state through `lambda:` (see `examples/advanced.yaml`).
+
+### Changed
+- Requests to the AC are sent strictly one at a time, because the AC drops a command sent while it is still answering a poll.
+- A SET is retried up to twice. Several changes made in quick succession are merged into one SET.
+- The external `sensor:` is still preferred for the current temperature. If it is unavailable, the AC's own indoor sensor is used.
+- Documentation and examples updated to match.
+
+### Fixed
+- Turbo was read as "AC off", and the next command switched the unit off.
+- Quiet was read back as fan LOW and stuck.
+- Comfort and quiet were mixed up.
+- Commands were occasionally lost when they collided with a poll.
+- Room temperature decoding was wrong. The value formerly taken from CMD 0x0A was a counter.
+
+---
+
 ## [1.0.0] - 2025-10-16
 
 ### Added
@@ -69,7 +103,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned Features
-- Room temperature sensor (if AC reports it reliably)
 - Timer control (if position can be identified)
 - Generator mode (if found through additional hardware testing)
 - Additional AC models support (community contributions)
@@ -85,4 +118,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Version History
 
+- **v2.0.0** (2026-12-15): Rewrite, state read-back, optional sensors, serialized requests
 - **v1.0.0** (2025-10-16): Initial production-ready release with 95% parameter validation

@@ -6,11 +6,13 @@ Custom ESPHome component for controlling TCL air conditioners via UART (Realtek 
 
 ✅ **Complete Protocol Implementation** (validated from real UART logs)
 - All climate modes: Cool, Heat, Dry, Fan, Auto
-- Fan speeds: Auto, Low, Medium, High (with Quiet and Turbo presets)
-- Temperature control: 16°C - 32°C
+- Fan modes: Auto, Quiet, Low, Middle, Medium, High, Focus
+- Temperature control: 16°C - 31°C in 1°C steps
 - Swing control: Vertical, Horizontal, Both
-- Special modes: ECO, Turbo (Boost), Quiet (Comfort), Sleep, Health
-- Display and Beeper control
+- Presets: ECO, Boost (turbo), Sleep, Comfort
+- Health mode, display and beeper control
+- Optional sensors: temperatures, compressor frequency, fan speed, current, voltage
+- Settings changed with the IR remote are read back from the AC
 
 ## Hardware Requirements
 
@@ -141,6 +143,30 @@ climate:
     # Default: max_right (most common in logs - 60%)
     horizontal_direction: "max_right"
 
+    # Optional external room sensor (preferred for current_temperature).
+    # If it is unavailable, the AC's own indoor sensor is used.
+    # sensor: room_temperature
+
+    # Optional sensors, each takes a normal sensor config
+    indoor_temperature:
+      name: "Indoor Temperature"
+    indoor_coil_temperature:
+      name: "Indoor Coil Temperature"
+    outdoor_temperature:
+      name: "Outdoor Temperature"
+    outdoor_coil_temperature:
+      name: "Outdoor Coil Temperature"
+    discharge_temperature:
+      name: "Discharge Temperature"
+    compressor_frequency:
+      name: "Compressor Frequency"
+    fan_speed:
+      name: "Fan Speed"
+    current:
+      name: "Current"
+    voltage:
+      name: "Voltage"
+
 # Optional: Status LED
 status_led:
   pin:
@@ -162,16 +188,17 @@ Once configured, the AC will appear as a Climate entity in Home Assistant with t
 
 ### Fan Modes
 - **Auto**: Automatic fan speed
-- **Low**: Low speed (default, most common in logs)
-- **Medium**: Medium speed
-- **High**: Maximum speed
+- **Quiet**: The AC's mute flag
+- **Low, Middle, Medium, High, Focus**: Five real speeds, slowest to fastest
 
 ### Presets
 - **None**: Normal operation
-- **ECO**: Energy-saving mode (works best with Auto HVAC mode)
+- **ECO**: Energy-saving mode (does not change the HVAC mode)
 - **Boost**: Turbo mode for rapid cooling/heating
-- **Comfort**: Quiet mode (minimal noise)
-- **Sleep**: Sleep mode (gradual temperature adjustment)
+- **Sleep**: Sleep mode
+- **Comfort**: Comfort mode
+
+Turbo, eco, sleep, comfort, display, health mode and the louver positions are read back from the AC, so changes made with the IR remote show up in Home Assistant. Only the beeper is write-only.
 
 ### Swing Modes
 - **Off**: Fixed direction (uses configured position)
@@ -180,36 +207,45 @@ Once configured, the AC will appear as a Climate entity in Home Assistant with t
 - **Both**: Both directions swing
 
 ### Temperature
-- Range: 16°C - 32°C
+- Range: 16°C - 31°C
 - Step: 1°C
-- Shows both target and current temperature (when available)
+- Current temperature comes from the external `sensor:` if configured and available, otherwise from the AC's own indoor sensor (whole °C only)
+
+### Optional Sensors
+
+Set as keys directly under the `climate:` entry, each with a normal sensor config (e.g. `name:`):
+
+| Key | Unit | Notes |
+|-----|------|-------|
+| `indoor_temperature` | °C | Whole degrees only |
+| `indoor_coil_temperature` | °C | |
+| `outdoor_temperature` | °C | |
+| `outdoor_coil_temperature` | °C | Scaling inferred |
+| `discharge_temperature` | °C | Scaling inferred |
+| `compressor_frequency` | Hz | |
+| `fan_speed` | rpm | Raw value x10, inferred |
+| `current` | A | Whole amperes |
+| `voltage` | V | |
+
+The scaling of `outdoor_coil_temperature`, `discharge_temperature` and `fan_speed` is inferred and has not been cross-checked against a reference instrument.
+
+### Runtime Control from Lambdas
+
+These methods can be called on the climate object (`id(my_ac)->...`); each call sends a SET packet:
+`set_vertical_airflow`, `set_horizontal_airflow`, `set_vertical_swing`, `set_horizontal_swing`, `set_display_state`, `set_beeper_state`, `set_health_mode`, plus the matching `get_...` getters. See [API_SERVICES.md](API_SERVICES.md) and `examples/advanced.yaml`.
+
+### Communication
+
+Requests to the AC are sent strictly one at a time, because the AC drops a command that arrives while it is still answering a poll. A SET is retried up to twice, and several changes made in quick succession are merged into one SET.
 
 ## Protocol Details
 
 This component is based on extensive UART log analysis from a real TCL AC unit:
 
 - **Protocol**: Binary packet-based (XOR checksum)
-- **Packet Structure**: 38 bytes for SET commands, 7 bytes for POLL
-- **Header**: BB 00 01 (MCU to AC), BB 00 04 (AC to MCU)
-- **Validated**: All checksums, temperature formulas, flag positions tested against 53 real packets
-
-### Validated Features
-
-| Feature | Byte Position | Validation Status |
-|---------|--------------|-------------------|
-| Mode (Cool/Heat/Dry/Fan/Auto) | Byte 7 bits 0-4 | ✅ 100% |
-| ECO Mode | Byte 7 bit 7 | ✅ Observed 1x |
-| Display On/Off | Byte 7 bit 6 | ✅ Observed 7x ON |
-| Beeper On/Off | Byte 7 bit 5 | ✅ Observed 52/53 ON |
-| Fan Speed (8 levels) | Byte 8 bits 0-2 | ✅ Observed 44x Low |
-| Quiet Mode | Byte 8 bit 7 | ✅ Observed 1x |
-| Turbo Mode | Byte 8 bit 6 | ✅ Observed 3x |
-| Health Mode | Byte 8 bit 5 | ⚠️ Position identified, not observed |
-| Sleep Mode (0/1/2) | Byte 19 | ✅ Observed 3x |
-| Vertical Direction | Byte 32 | ✅ Observed 40x default |
-| Horizontal Direction | Byte 33 | ✅ Observed 32x default |
-| Temperature | Byte 31 | ✅ Formula validated |
-| Checksum (XOR) | Last byte | ✅ 100% validated |
+- **Packet Structure**: 38 bytes for SET commands, 31 bytes for POLL, 61 bytes for AC status
+- **Header**: 0xBB
+- **Details**: see [PROTOCOL.md](PROTOCOL.md)
 
 ## Troubleshooting
 
@@ -222,8 +258,8 @@ This component is based on extensive UART log analysis from a real TCL AC unit:
 
 ### Incorrect temperature readings
 
-- Temperature formulas validated: `raw - 12 = celsius` (target temp)
-- If readings seem off, check if AC is sending temperature response packets
+- The AC reports the indoor temperature in whole °C only. Use an external `sensor:` for finer resolution.
+- If readings seem off, see PROTOCOL.md for the decoding.
 
 ### Checksum errors in logs
 
@@ -249,9 +285,14 @@ esphome-tcl-ac/
 │       ├── climate.py        # Climate platform integration
 │       ├── tcl_ac.h          # C++ header with protocol constants
 │       └── tcl_ac.cpp        # C++ implementation
+├── captures/                 # JSON-lines UART captures (2026-12-15)
+├── tools/
+│   ├── capture.py            # Capture UART traffic via the ESPHome API
+│   └── timeline.py           # Print a timeline from a capture
 ├── examples/
 │   ├── basic.yaml            # Basic configuration example
-│   └── advanced.yaml         # Advanced with all options
+│   ├── advanced.yaml         # Advanced with all options
+│   └── debug.yaml            # Verbose logging and UART debug
 ├── README.md                 # This file
 └── LICENSE
 ```
@@ -264,11 +305,16 @@ Contributions are welcome! Please:
 3. Update documentation
 4. Follow ESPHome coding standards
 
+## Analysis Tools
+
+`tools/capture.py` and `tools/timeline.py` need `aioesphomeapi`. `capture.py` reads the device's API key from a local ESPHome YAML and connects to the device IP, both passed as arguments (`capture.py <device.yaml> <ip> <seconds> [outfile]`). Adapt paths and IP to your setup. The captures in `captures/` were recorded on 2026-12-15.
+
 ## Limitations
 
 - **Generator Mode**: Not found in any captured packets (position unknown)
-- **Comfort Mode**: Position identified but never observed in use
-- **Room Temperature**: AC may not always send current temperature updates
+- **Indoor temperature**: Whole °C only
+- **Beeper**: Write-only, the AC does not report it
+- **Inferred scaling**: `outdoor_coil_temperature`, `discharge_temperature` and `fan_speed`
 
 ## License
 
@@ -291,6 +337,4 @@ For issues, questions, or contributions:
 
 ---
 
-**Status**: Production-ready (10/11 requested parameters validated, 91% success rate)
-
-**Last Updated**: October 2025
+**Last Updated**: December 2026

@@ -76,7 +76,7 @@ switch:
   - platform: template
     name: "AC Health Mode"
     icon: "mdi:air-filter"
-    optimistic: true
+    lambda: 'return id(my_ac)->get_health_mode();'
     turn_on_action:
       - lambda: 'id(my_ac)->set_health_mode(true);'
     turn_off_action:
@@ -85,7 +85,7 @@ switch:
   - platform: template
     name: "AC Display"
     icon: "mdi:monitor"
-    optimistic: true
+    lambda: 'return id(my_ac)->get_display_state();'
     turn_on_action:
       - lambda: 'id(my_ac)->set_display_state(true);'
     turn_off_action:

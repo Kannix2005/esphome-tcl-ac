@@ -3,13 +3,52 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import climate, sensor, uart
-from esphome.const import CONF_ID, CONF_SENSOR
+from esphome.const import (
+    CONF_ID,
+    CONF_SENSOR,
+    DEVICE_CLASS_CURRENT,
+    DEVICE_CLASS_FREQUENCY,
+    DEVICE_CLASS_TEMPERATURE,
+    DEVICE_CLASS_VOLTAGE,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_AMPERE,
+    UNIT_CELSIUS,
+    UNIT_HERTZ,
+    UNIT_REVOLUTIONS_PER_MINUTE,
+    UNIT_VOLT,
+)
 
 CODEOWNERS = ["@Kannix2005"]
 DEPENDENCIES = ["uart"]
+AUTO_LOAD = ["sensor"]
 
 # Import from parent component
 from . import tcl_ac_ns, TclAcClimate, CONF_BEEPER, CONF_DISPLAY, CONF_VERTICAL_DIRECTION, CONF_HORIZONTAL_DIRECTION
+
+
+
+def _measurement(unit, device_class=None, decimals=0):
+    kwargs = {"device_class": device_class} if device_class else {}
+    return sensor.sensor_schema(
+        unit_of_measurement=unit,
+        accuracy_decimals=decimals,
+        state_class=STATE_CLASS_MEASUREMENT,
+        **kwargs,
+    )
+
+
+# Optional sensors decoded from the status packet (see PROTOCOL.md)
+MEASUREMENTS = {
+    "indoor_temperature": _measurement(UNIT_CELSIUS, DEVICE_CLASS_TEMPERATURE),
+    "indoor_coil_temperature": _measurement(UNIT_CELSIUS, DEVICE_CLASS_TEMPERATURE, 1),
+    "outdoor_temperature": _measurement(UNIT_CELSIUS, DEVICE_CLASS_TEMPERATURE),
+    "outdoor_coil_temperature": _measurement(UNIT_CELSIUS, DEVICE_CLASS_TEMPERATURE),
+    "discharge_temperature": _measurement(UNIT_CELSIUS, DEVICE_CLASS_TEMPERATURE),
+    "compressor_frequency": _measurement(UNIT_HERTZ, DEVICE_CLASS_FREQUENCY),
+    "fan_speed": _measurement(UNIT_REVOLUTIONS_PER_MINUTE),
+    "current": _measurement(UNIT_AMPERE, DEVICE_CLASS_CURRENT),
+    "voltage": _measurement(UNIT_VOLT, DEVICE_CLASS_VOLTAGE),
+}
 
 # Climate platform schema (ESPHome 2026+ renamed CLIMATE_SCHEMA to _CLIMATE_SCHEMA)
 _BASE_SCHEMA = getattr(climate, "CLIMATE_SCHEMA", None) or getattr(climate, "_CLIMATE_SCHEMA")
@@ -19,6 +58,7 @@ CONFIG_SCHEMA = _BASE_SCHEMA.extend(
         cv.Optional(CONF_BEEPER, default=True): cv.boolean,
         cv.Optional(CONF_DISPLAY, default=False): cv.boolean,
         cv.Optional(CONF_SENSOR): cv.use_id(sensor.Sensor),
+        **{cv.Optional(key): schema for key, schema in MEASUREMENTS.items()},
         cv.Optional(CONF_VERTICAL_DIRECTION, default="max_down"): cv.one_of(
             "max_up", "up", "center", "down", "max_down", "swing", lower=True
         ),
@@ -45,6 +85,11 @@ async def to_code(config):
         sens = await cg.get_variable(config[CONF_SENSOR])
         cg.add(var.set_sensor(sens))
     
+    for key in MEASUREMENTS:
+        if key in config:
+            sens = await sensor.new_sensor(config[key])
+            cg.add(getattr(var, f"set_{key}_sensor")(sens))
+
     # Vertical direction mapping
     vertical_map = {
         "max_up": 1,
